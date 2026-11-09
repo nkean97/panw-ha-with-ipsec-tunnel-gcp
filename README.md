@@ -1,29 +1,29 @@
-# Palo Alto Networks VM-Series in AWS: HA Pair plus an IPsec-Connected Branch Site
+# Palo Alto Networks VM-Series in Google Cloud: HA Pair plus an IPsec-Connected Branch Site
 
 > [!WARNING]
 > **Not for production use.** This project is a demonstration. It was built
 > to show two things: an active/passive firewall pair spread across two
-> Amazon Web Services (AWS) Availability Zones can fail over while keeping a
-> floating public IP address, and a branch site's IPsec tunnel to that address
-> follows the failover.
+> Google Cloud zones can fail over while keeping a floating public IP
+> address, and a branch site's IPsec tunnel to that address follows the
+> failover.
 >
 > **Use it at your own risk.** It is not officially supported by Palo Alto
-> Networks, AWS, or any other entity. No warranty is given, and nobody is
+> Networks, Google, or any other entity. No warranty is given, and nobody is
 > responsible for any cost, outage, security exposure, or other consequence
 > of using it.
 
 Terraform and Python that build **three Palo Alto Networks VM-Series
-firewalls in two VPCs** in AWS (`us-east-2`):
+firewalls** in Google Cloud (project `YOUR-PROJECT-ID`, region `us-central1`):
 
-1. **A security VPC with an active/passive high-availability (HA) pair**, one
-   firewall in each of two Availability Zones (AZs). Test servers sit behind
-   the pair, and a test web site is published on a **floating public IP** that
-   moves to whichever firewall is active.
-2. **A branch VPC with a standalone firewall**, licensed at first boot from
+1. **A security site with an active/passive high-availability (HA) pair**,
+   one firewall in each of two zones. Test servers sit behind the pair in two
+   spoke VPC networks, and a test web site is published on a **floating
+   public IP** that always reaches whichever firewall is active.
+2. **A branch site with a standalone firewall**, licensed at first boot from
    its own bootstrap package, with a test server behind it.
 3. **An IPsec tunnel** from the branch firewall to the pair's floating IP,
-   joining the two VPCs. Because the pair's end of the tunnel is the floating
-   IP, the tunnel follows the active firewall through a failover.
+   joining the two sites. Because the pair's end of the tunnel is the
+   floating IP, the tunnel follows the active firewall through a failover.
 
 All three firewalls run PAN-OS 11.2.15, and each is updated to the latest
 Applications and Threats, Antivirus and WildFire content, with recurring
@@ -35,9 +35,9 @@ build only the HA pair.
 
 **If you have never used this project, start with
 [`DEPLOYMENT-GUIDE.md`](DEPLOYMENT-GUIDE.md).** It assumes no Terraform,
-AWS, or Palo Alto experience and shows the expected output at every step.
-This README is the reference: what gets built, how failover and the tunnel
-work, and why it is designed the way it is.
+Google Cloud, or Palo Alto experience and shows the expected output at every
+step. This README is the reference: what gets built, how failover and the
+tunnel work, and why it is designed the way it is.
 
 ---
 
@@ -46,53 +46,62 @@ work, and why it is designed the way it is.
 ```
                                        Internet
                ┌──────────────────────────┴──────────────────────────┐
-       branch tunnel EIP                                       floating EIP
-               │                                      (always on the ACTIVE firewall)
+     branch untrust public IP                               floating IP (external NLB)
+               │                                     (always reaches the ACTIVE firewall)
                │◄════════════ IPsec tunnel (IKEv2, NAT-T) ══════════►│
                │                                                     │
  ┌─────────────┴─────────────┐   ┌───────────────────────────────────┴───────────────┐
- │ BRANCH VPC 10.200.0.0/16  │   │ SECURITY VPC 10.100.0.0/16                        │
- │ us-east-2a                │   │                                                   │
- │                           │   │   us-east-2a                      us-east-2b      │
+ │ BRANCH SITE 10.200.0.0/16 │   │ SECURITY SITE 10.100.0.0/16                       │
+ │ us-central1-a             │   │                                                   │
+ │                           │   │   us-central1-a                   us-central1-b   │
  │  Branch FW (standalone)   │   │   FW-A  ACTIVE  ◄── HA1 + HA2 ──► FW-B  PASSIVE   │
  │             │             │   │        │                                          │
- │             │             │   │        │  route tables point at the active FW     │
- │  test server + web page   │   │   test servers + web page, one per AZ             │
- │  10.200.10.0/24           │   │   10.100.20.0/24              10.100.21.0/24      │
+ │             │             │   │        │  internal NLB = workloads' next hop      │
+ │  test server + web page   │   │   spoke A test server          spoke B test server│
+ │  10.200.10.0/24           │   │   10.100.20.0/24               10.100.21.0/24     │
  └───────────────────────────┘   └───────────────────────────────────────────────────┘
 ```
 
 | Part | What it is | What it demonstrates |
 |---|---|---|
-| **Security VPC (HA pair)** | FW-A and FW-B, active/passive across two AZs, with a floating Elastic IP (EIP) and a test server in each AZ | Failover with a public IP that does not change: routes and the floating EIP move to the new active firewall in about 10 seconds |
-| **Branch VPC** | One standalone VM-Series and one test server | A third firewall, licensed at first boot from its own bootstrap package |
-| **IPsec tunnel** | Route-based IKEv2 tunnel from the branch firewall to the floating EIP | Site-to-site traffic between the two VPCs. The tunnel stays pointed at the floating EIP when the pair fails over |
+| **Security site (HA pair)** | FW-A and FW-B, active/passive across two zones, behind an external and an internal passthrough Network Load Balancer, with a test server in each of two spoke VPCs | Failover with a public IP that does not change: both load balancers stop sending to the failed firewall and start sending to the new active one, with no API calls |
+| **Branch site** | One standalone VM-Series and one test server | A third firewall, licensed at first boot from its own bootstrap package |
+| **IPsec tunnel** | Route-based IKEv2 tunnel from the branch firewall to the floating IP | Site-to-site traffic between the two sites. The tunnel stays pointed at the floating IP when the pair fails over |
 
 ### What happens on failover
 
-Only one firewall of the pair handles traffic at a time. The test servers'
-AWS route tables point at the **active** firewall, and the **floating** public
-IP is attached to it. If the active firewall fails, the passive one takes over
-and its VM-Series AWS plugin calls the AWS API to **repoint the route tables
-at itself and move the floating IP to itself**. On the deployed stack, routes
-moved in about **10 seconds** and the published web site answered again
-within about **12 seconds** of the active firewall being suspended.
+Only one firewall of the pair handles traffic at a time. Both firewalls are
+backends of two load balancers:
+
+- an **external passthrough NLB** whose static IP is the **floating IP**
+  (inbound, egress and the IPsec tunnel), and
+- an **internal passthrough NLB** that is the **next hop of the default
+  route** the workloads use.
+
+Each load balancer's health check probes the firewall itself, and only the
+**active** firewall's dataplane answers. If the active firewall fails, the
+passive one takes over, starts answering the health checks, and both load
+balancers move to it. Detection takes about 6 seconds (two failed checks 3
+seconds apart), so the published web site is **expected** to answer again
+within roughly 5 to 15 seconds of a failure. Measure it on your deploy with
+`configure.py --failover-test`.
 
 The branch firewall's tunnel peer is the floating IP, not either firewall's
-own address, so nothing changes at the branch. The new active firewall's
-tunnel monitor finds that the security associations (SAs) it inherited from
-its peer cannot carry traffic, and negotiates fresh ones with the branch
-(design note 10). On the deployed stack the tunnel carried traffic again
-about **35 seconds** after the failover. `configure.py --failover-test`
-checks the tunnel again after each failover.
+own address, so nothing changes at the branch. Both nodes of the pair carry
+the floating IP on a loopback interface, so the IPsec security associations
+(SAs) the new active firewall inherits over HA2 are addressed correctly. If
+they still do not carry traffic, the tunnel monitors on both ends renegotiate
+(design note 10). `configure.py --failover-test` checks the tunnel again
+after each failover.
 
 ---
 
 ## Quick start
 
 ```bash
-aws sts get-caller-identity          # confirm the AWS CLI is logged in
-./deploy.sh                          # check, plan, confirm, build, configure, verify
+gcloud auth login                         # the gcloud CLI
+gcloud auth application-default login     # credentials Terraform uses
+./deploy.sh                               # check, plan, confirm, build, configure, verify
 ```
 
 Before the first run, put your BYOL auth code(s) in `terraform.tfvars`.
@@ -118,79 +127,90 @@ show the same server before and after a failover.
 | `./deploy.sh --yes` | Same as `./deploy.sh` without the prompt |
 | `./deploy.sh --verify` | Same as `configure.py --verify-only` |
 | `python3 scripts/configure.py` | Post-deploy configuration of all three firewalls, then verification (safe to re-run) |
-| `python3 scripts/configure.py --verify-only` | Health check of the pair, the published web site and the tunnel; changes no configuration |
-| `python3 scripts/configure.py --failover-test` | Suspend the active firewall, time the route move and the web site's recovery, restore it as standby, then re-check the tunnel |
+| `python3 scripts/configure.py --verify-only` | Health check of the pair, the load balancers, the published web site and the tunnel; changes no configuration |
+| `python3 scripts/configure.py --failover-test` | Suspend the active firewall, time the load balancers' switch and the web site's recovery, restore it as standby, then re-check the tunnel |
 | `python3 scripts/configure.py --sync-config` | Copy policy changes from the active firewall to the passive one |
-| `./scripts/watch-failover.sh` | Read-only live view of the route tables (run in a second terminal) |
+| `./scripts/watch-failover.sh` | Read-only live view of both load balancers' backend health (run in a second terminal) |
 | `./destroy.sh` | Delete everything |
 
 ---
 
 ## What gets built
 
-### Security VPC: the HA pair
+### Security site: the HA pair
+
+Google Cloud places every network interface (NIC) of a VM in a **different
+VPC network**, so the pair uses four: untrust, mgmt, trust and ha2. Subnets
+are regional, so both firewalls share one subnet per role even though they
+run in different zones.
 
 ```
                                 Internet
                                    │
-                         floating EIP (public)
-                     on the ACTIVE firewall's untrust IP
+                  floating IP (external passthrough NLB)
+                     delivers only to the ACTIVE firewall
                                    │
-            us-east-2a             │             us-east-2b
+          us-central1-a            │            us-central1-b
    ┌──────────────────────────┐    │    ┌──────────────────────────┐
    │ FW-A   (active)          │    │    │ FW-B   (passive)         │
-   │ mgmt     10.100.0.10  ◄──┼─ HA1 ──►│ mgmt     10.100.10.10    │
-   │ ha2      10.100.1.10  ◄──┼─ HA2 ──►│ ha2      10.100.11.10    │
-   │ untrust  10.100.2.10  ◄──┼─ EIP    │ untrust  10.100.12.10    │
-   │ trust    10.100.3.10     │         │ trust    10.100.13.10    │
+   │ untrust  10.100.2.10  ◄──┼─ NLB ──►│ untrust  10.100.2.11     │  nic0
+   │ mgmt     10.100.0.10  ◄──┼─ HA1 ──►│ mgmt     10.100.0.11     │  nic1
+   │ trust    10.100.3.10  ◄──┼─ ILB ──►│ trust    10.100.3.11     │  nic2
+   │ ha2      10.100.1.10  ◄──┼─ HA2 ──►│ ha2      10.100.1.11     │  nic3
    │ tunnel.1 169.254.100.1   │         │ tunnel.1 169.254.100.1   │
    └────────────┬─────────────┘         └──────────────────────────┘
-                │ route tables: 0.0.0.0/0 and cross-AZ traffic -> active trust ENI
+                │ trust VPC: 0.0.0.0/0 -> internal NLB 10.100.3.100,
+                │ exported to both spokes over VPC peering
    ┌────────────┴─────────────┐         ┌──────────────────────────┐
-   │ workload 10.100.20.0/24  │         │ workload 10.100.21.0/24  │
+   │ spoke A 10.100.20.0/24   │         │ spoke B 10.100.21.0/24   │
    │ test server + web page   │         │ test server + web page   │
    └──────────────────────────┘         └──────────────────────────┘
 ```
 
-On failover the arrows that point at FW-A (the routes and the floating EIP)
-move to FW-B. Nothing else changes. Both firewalls carry the same tunnel
-interface address; only the active one has its data interfaces up.
+On failover nothing is rewritten: FW-B starts passing the health checks, FW-A
+stops, and both load balancers follow. Both firewalls carry the same tunnel
+interface address and the same loopback addresses; only the active one has
+its dataplane up.
 
 | Layer | What |
 |---|---|
-| Network | VPC `10.100.0.0/16`, internet gateway, 10 subnets (mgmt, ha2, untrust, trust, workload, one of each per AZ), route tables |
-| Firewalls | 2 × VM-Series on `m5.4xlarge` (16 vCPU / 64 GiB, needed for the licensed model), 4 network interfaces (ENIs) each, source/destination check off on the data interfaces |
-| Public IPs | 1 Elastic IP (EIP) per firewall for management, plus **1 floating EIP** that serves inbound traffic, outbound traffic and the tunnel, and follows the active firewall |
-| IAM | Firewall instance role: read the bootstrap bucket, and `ReplaceRoute` / `AssociateAddress` (scoped to this stack's route tables) for failover |
-| Test workloads | 1 × Amazon Linux 2023 `t3.micro` per AZ, managed through AWS Systems Manager (SSM). No SSH, no public IP. Each runs a small web server showing its own IP |
+| Network | 4 VPC networks for the firewall NICs (untrust, mgmt, trust, ha2), each with one regional subnet carved from `10.100.0.0/16`, plus 2 workload spoke VPCs peered to trust |
+| Firewalls | 2 × VM-Series on `n2-standard-16` (16 vCPU / 64 GB, needed for the licensed model), 4 NICs each, IP forwarding on |
+| Load balancers | External passthrough NLB (floating IP, all protocols and ports) and internal passthrough NLB (`10.100.3.100`, next hop for `0.0.0.0/0`), both with TCP 443 health checks against the firewalls |
+| Public IPs | 1 static external IP per firewall for management, plus **1 floating IP** (the external NLB) that serves inbound traffic, outbound traffic and the tunnel |
+| Service account | Firewall service account: read its own bootstrap buckets, write logs and metrics. No permission to change routes or addresses: failover does not need any |
+| Test workloads | 1 × Debian 12 `e2-small` per spoke, managed over Identity-Aware Proxy (IAP) TCP forwarding with OS Login. No public IP. Each runs a small web server showing its own IP |
 
-| AWS ENI | PAN-OS interface | Role | Address |
+| Google Cloud NIC | PAN-OS interface | Role | Address |
 |---|---|---|---|
-| eth0 | `management` | Web UI, XML API, and the HA1 control link | DHCP (fixed ENI IP) |
-| eth1 | `ethernet1/1` | HA2 session-state sync (UDP 29281) | static |
-| eth2 | `ethernet1/2` | untrust (internet side, tunnel endpoint) | DHCP (fixed ENI IP) |
-| eth3 | `ethernet1/3` | trust (inside) | DHCP (fixed ENI IP) |
+| nic0 | `ethernet1/1` | untrust (internet side, external NLB backend) | DHCP (reserved NIC IP) |
+| nic1 | `management` | Web UI, XML API, and the HA1 control link | DHCP (reserved NIC IP) |
+| nic2 | `ethernet1/2` | trust (inside, internal NLB backend) | DHCP (reserved NIC IP) |
+| nic3 | `ethernet1/3` | HA2 session-state sync (UDP 29281) | static |
+| — | `loopback.1` | Floating IP: health checks, IKE local address, egress SNAT | floating IP /32 |
+| — | `loopback.2` | Internal NLB address: health checks | `10.100.3.100/32` |
 | — | `tunnel.1` | IPsec to the branch, zone `vpn` | `169.254.100.1/30` |
 
-HA2 uses UDP transport because the two HA2 interfaces are in different AZ
-subnets, so the link is routed, and UDP passes VPC security groups cleanly.
+The external passthrough NLB delivers only to a VM's nic0, so the pair runs
+with the VM-Series **management-interface swap**: nic0 is `ethernet1/1` and
+nic1 is management.
 
-### Branch VPC: the standalone firewall
+### Branch site: the standalone firewall
 
 ```
                          Internet
                             │
-             branch tunnel EIP  ◄═══ IPsec ═══►  floating EIP (security VPC)
+         branch untrust public IP  ◄═══ IPsec ═══►  floating IP (security site)
                             │
-                            │  us-east-2a
+                            │  us-central1-a
    ┌────────────────────────┴─────┐
    │ Branch FW (standalone)       │
-   │ mgmt     10.200.0.10  (EIP)  │
-   │ untrust  10.200.1.10  (EIP)  │
-   │ trust    10.200.2.10         │
+   │ mgmt     10.200.0.10  (IP)   │  nic0
+   │ untrust  10.200.1.10  (IP)   │  nic1
+   │ trust    10.200.2.10         │  nic2
    │ tunnel.1 169.254.100.2       │
    └──────────────┬───────────────┘
-                  │ route table: 0.0.0.0/0 -> branch FW trust ENI
+                  │ branch trust VPC: 0.0.0.0/0 -> 10.200.2.10 (workload tag only)
    ┌──────────────┴───────────────┐
    │ workload 10.200.10.0/24      │
    │ test server + web page       │
@@ -199,25 +219,25 @@ subnets, so the link is routed, and UDP passes VPC security groups cleanly.
 
 | Layer | What |
 |---|---|
-| Network | VPC `10.200.0.0/16` (`branch_vpc_cidr`), internet gateway, 4 subnets (mgmt, untrust, trust, workload) in one AZ, route tables |
-| Firewall | 1 × VM-Series, same image as the pair, `m5.4xlarge` by default (`branch_instance_type`, empty = `instance_type`), 3 ENIs, no HA |
-| Public IPs | 1 EIP for management, 1 EIP on untrust as the tunnel endpoint |
-| IAM | Its own role: read **only** its own prefix of the bootstrap bucket. It has none of the pair's failover permissions |
-| Untrust security group | Admits only the floating EIP. Nothing is published at the branch |
-| Test workload | 1 × `t3.micro`, same web server as the pair's test servers, SSM-managed |
+| Network | 3 VPC networks (mgmt, untrust, trust) with subnets from `10.200.0.0/16` (`branch_vpc_cidr`); the workload subnet is in the trust network |
+| Firewall | 1 × VM-Series, same image as the pair, `n2-standard-16` by default (`branch_machine_type`, empty = `machine_type`), 3 NICs, no HA, no interface swap |
+| Public IPs | 1 static external IP for management, 1 on untrust as the tunnel endpoint |
+| Service account | Its own: read **only** its own bootstrap bucket |
+| Untrust VPC firewall rule | Admits only the floating IP. Nothing is published at the branch |
+| Test workload | 1 × `e2-small`, same web server as the pair's test servers, IAP-managed |
 
-| AWS ENI | PAN-OS interface | Role | Address |
+| Google Cloud NIC | PAN-OS interface | Role | Address |
 |---|---|---|---|
-| eth0 | `management` | Web UI, XML API, licensing, content updates | DHCP (fixed ENI IP) |
-| eth1 | `ethernet1/1` | untrust (internet side, tunnel endpoint) | DHCP (fixed ENI IP) |
-| eth2 | `ethernet1/2` | trust (inside) | DHCP (fixed ENI IP) |
+| nic0 | `management` | Web UI, XML API, licensing, content updates | DHCP (reserved NIC IP) |
+| nic1 | `ethernet1/1` | untrust (internet side, tunnel endpoint) | DHCP (reserved NIC IP) |
+| nic2 | `ethernet1/2` | trust (inside) | DHCP (reserved NIC IP) |
 | — | `tunnel.1` | IPsec to the HA pair, zone `vpn` | `169.254.100.2/30` |
 
 ### Shared by both sites
 
 | Layer | What |
 |---|---|
-| Bootstrap | One encrypted, versioned, TLS-only S3 bucket. Each firewall has its own prefix holding its `init-cfg.txt`, `bootstrap.xml` and license auth code |
+| Bootstrap | One Cloud Storage bucket per firewall (uniform access, public access prevented, versioned), holding its `init-cfg.txt`, `bootstrap.xml` and license auth code |
 | Credentials | One PAN-OS admin password and one SSH key for all three firewalls |
 | Local files | `.secrets/admin_password` (PAN-OS password), `.secrets/panw-ha-key.pem` (SSH key) and `.secrets/ipsec_psk` (IKE pre-shared key), mode 0600, git-ignored |
 
@@ -225,27 +245,28 @@ subnets, so the link is routed, and UDP passes VPC security groups cleanly.
 
 | Item | Setting |
 |---|---|
-| Endpoints | Branch untrust EIP ↔ the pair's floating EIP |
+| Endpoints | Branch untrust public IP ↔ the pair's floating IP |
 | IKE | IKEv2, AES-256-CBC / SHA-256 / DH group 14, 8 h; pre-shared key (generated into `.secrets/ipsec_psk`, or set `ipsec_psk`) |
 | IPsec | ESP AES-256-CBC / SHA-256, PFS group 14, 1 h |
-| NAT traversal | On at both ends. Both firewalls sit behind AWS 1:1 NAT, so each identifies itself by its **public** IP (IKE ID type `ipaddr`) |
+| NAT traversal | On at both ends. The branch sits behind Google Cloud's 1:1 NAT and identifies itself by its **public** IP; the pair owns the floating IP directly (IKE ID type `ipaddr` on both) |
 | Tunnel interfaces | `tunnel.1` on all three firewalls, `169.254.100.0/30` (`tunnel_cidr`): `.1` on the pair, `.2` at the branch |
-| Routing | Static route on each end: the other VPC's CIDR via `tunnel.1`. The pair's workload route tables need no change (their default route already points at the active firewall) |
-| Tunnel monitoring | Both ends ping the other's tunnel address every 3 s (profile `panw-tunnel-monitor`, 5 misses = down, action wait-recover). Keeps an SA up at all times; on the pair it is what renegotiates after a failover (design note 10) |
+| Routing | Static route on each end: the other site's CIDR via `tunnel.1`. The pair's workloads need no change (their default route already reaches the active firewall) |
+| Tunnel monitoring | Both ends ping the other's tunnel address every 3 s (profile `panw-tunnel-monitor`, 5 misses = down, action wait-recover). Keeps an SA up at all times and renegotiates after a failover if needed (design note 10) |
 | Names | Pair: IKE gateway `branch-gw`, tunnel `to-branch`. Branch: IKE gateway `hub-gw`, tunnel `to-hub` |
 
 ### Firewall policy
 
 | Rule | On | Source of truth | What it does |
 |---|---|---|---|
-| `outbound-snat` (NAT) | all three | bootstrap | Workload egress is source-NATed to the untrust interface. On the pair that carries the floating EIP; at the branch, the branch EIP |
+| `outbound-snat` (NAT) | all three | bootstrap | Workload egress is source-NATed. On the pair to the floating IP; at the branch to the untrust interface (Google Cloud maps it to the branch public IP) |
+| `allow-health-checks` | pair | bootstrap | Google Cloud health-check ranges → the floating and internal NLB addresses, TCP 443 |
 | `allow-outbound` | all three | bootstrap | trust → untrust |
-| `allow-east-west` | pair | bootstrap | Workload-to-workload traffic across AZs, inspected on trust |
-| `inbound-dnat-1`, `inbound-dnat-2` (NAT) | pair | `configure.py` | Floating IP, TCP 80 → the test web server. One rule per firewall's untrust IP. Also source-NATs to that firewall's trust IP (see design notes) |
+| `allow-east-west` | pair | bootstrap | Traffic between the two workload spokes, inspected on trust |
+| `inbound-dnat` (NAT) | pair | `configure.py` | Floating IP, TCP 80 → the test web server. Also source-NATs to the active firewall's trust address (see design notes) |
 | `allow-inbound` | pair | `configure.py` | untrust → trust for the published service |
-| `allow-site-to-site` | all three | `configure.py` | trust ↔ vpn, between the two VPC CIDRs |
+| `allow-site-to-site` | all three | `configure.py` | trust ↔ vpn, between the two sites' CIDRs |
 | `allow-tunnel-monitor` | all three | `configure.py` | Ping between the tunnel interface addresses (vpn → vpn) |
-| `allow-ike` | all three | `configure.py` | IKE and ESP between the tunnel peer's public IP and this site's private range, both directions (untrust → untrust; see design note 9) |
+| `allow-ike` | all three | `configure.py` | IKE and ESP between the tunnel peer's public IP and this firewall's own IKE source, both directions (untrust → untrust; see design note 9) |
 | `deny-all` | all three | bootstrap | Logged clean-up rule. Every rule above sits before it |
 
 The inbound rules are added by `configure.py` rather than the bootstrap
@@ -258,10 +279,11 @@ tunnel rules also come from `configure.py` is design note 7.
 
 ## How it is configured
 
-**Terraform** builds both VPCs and all three firewalls. Each firewall boots
-from its own bootstrap package, which sets interfaces, zones, routes, the
-egress policy, the admin accounts and (for BYOL) the license. The pair's
-package also carries the HA settings.
+**Terraform** builds the VPC networks, load balancers and all three
+firewalls. Each firewall boots from its own bootstrap package, which sets
+interfaces, loopbacks, zones, virtual routers, the egress and health-check
+policy, the admin accounts and (for BYOL) the license. The pair's package
+also carries the HA settings.
 
 **`scripts/configure.py`** then does what a bootstrap package cannot. Run
 with no arguments, it is idempotent: re-running changes nothing that is
@@ -269,137 +291,149 @@ already right.
 
 1. Waits for all three firewalls' management APIs and logs in.
 2. Reports licenses and fetches them if missing.
-3. Sets the pair's AWS plugin failover mode to `secondary-ip`.
-4. **Content updates, on all three firewalls:** downloads and installs the
+3. **Content updates, on all three firewalls:** downloads and installs the
    newest Applications and Threats package (it carries the Advanced Threat
    Prevention signatures), then the newest Antivirus and WildFire packages if
    those licenses are present. Then it schedules recurring updates: threats
    every 30 minutes, antivirus hourly, WildFire every minute, all
    download-and-install. Each node of the pair is updated on its own, because
    HA config sync is off.
-5. **IPsec tunnel:** configures both ends (crypto profiles, `tunnel.1`, IKE
+4. **IPsec tunnel:** configures both ends (crypto profiles, `tunnel.1`, IKE
    gateway, IPsec tunnel, static route, zone `vpn`, the tunnel rules) on all
    three firewalls, and commits each.
-6. Creates or updates the inbound web rules on the active firewall, commits,
+5. Creates or updates the inbound web rules on the active firewall, commits,
    and syncs policy to the passive firewall.
-7. Verifies: IAM, HA state, each firewall's next hops, the AWS route tables,
-   that `http://<floating-ip>/` answers, and the tunnel. For the tunnel it
-   checks for an SA at the branch (and starts negotiation if there is none),
-   reports the SA on the active firewall of the pair, then has the branch
-   test server fetch `http://<pair test server>/ip` through SSM, across the
-   tunnel.
+6. Verifies: HA state, each firewall's next hops, that **both load balancers
+   see exactly the active firewall as healthy**, that `http://<floating-ip>/`
+   answers, and the tunnel. For the tunnel it checks for an SA at the branch
+   (and starts negotiation if there is none), reports the SA on the active
+   firewall of the pair, then has the branch test server fetch
+   `http://<pair test server>/ip` over IAP SSH, across the tunnel.
 
-`--verify-only` runs steps 1, 2 and 7 only.
+`--verify-only` runs steps 1, 2 and 6 only.
 
 ---
 
 ## Design decisions
 
-Every note was verified on a live deployment of PAN-OS 11.2.15, the version
-this project deploys (`panos_version_filter`), including failover tests in
-both directions. Several replace earlier assumptions that turned out to be
-wrong, so they are worth knowing before you change anything.
+The PAN-OS behaviour behind these notes (HA, content updates, IPsec, the
+policy-sync approach) was verified on PAN-OS 11.2.15 in an earlier
+deployment of this design on another cloud. The Google Cloud specifics
+(load-balancer failover, loopback health checks, egress through the floating
+IP) follow Google Cloud and Palo Alto Networks' documented patterns and
+**should be confirmed on the first deploy**: `configure.py` checks each of
+them.
 
 ### HA pair
 
-**1. The plugin does the AWS work, in `secondary-ip` failover mode.**
-When a firewall becomes active, the VM-Series plugin repoints every route
-that targets the peer's trust ENI at its own trust ENI, and moves the EIP
-that sits on the peer's **primary** untrust IP to its own primary untrust IP.
-It discovers both itself, so there are no route-table IDs to enter anywhere.
-The AMI defaults to `interface-move` mode, which cannot work across AZs (an
-ENI cannot attach to an instance in another AZ) and on these builds asks for
-a reboot to change packet IO mode. `configure.py` sets `secondary-ip` with an
-operational command on every run; it applies to both firewalls with no
-commit. **Never accept the "packet mmap / reboot" prompt in the GUI.**
+**1. Load balancers move the traffic; nothing calls an API.**
+Both firewalls are backends of an external passthrough NLB (the floating IP)
+and an internal passthrough NLB (the workloads' next hop). Each health check
+opens TCP 443 to the load balancer's own address, which each firewall carries
+on a loopback (`loopback.1`, `loopback.2`) with the `lb-health` interface
+management profile, restricted to Google's health-check ranges. A passive
+PAN-OS node's dataplane does not answer, so the load balancers only ever
+send to the active node. The firewalls' service account therefore needs no
+permission to change routes or addresses, and there are no route tables to
+rewrite or addresses to move. Both backend services use
+`NEVER_PERSIST` connection tracking, so flows leave a node the moment it
+turns unhealthy.
 
-**2. One floating EIP on the primary untrust IP.**
-Because the plugin moves whatever EIP is on the peer's primary untrust IP,
-the floating EIP lives there. A secondary private IP cannot move to a subnet
-in another AZ, so there are none. The passive firewall has no untrust EIP; it
-does not need one, because its data interfaces are down while passive.
-Terraform sets the EIP's initial placement on FW-A and then ignores where it
-is (`ignore_changes`), so an apply after a failover never pulls it back.
+**2. Passthrough means no translation, so the floating IP lives on the firewall.**
+Passthrough load balancers deliver packets with their original destination.
+Inbound traffic therefore reaches the firewall addressed to the floating IP,
+which is why the inbound NAT rule, the IKE gateway, and the egress SNAT all
+use the floating IP itself (`loopback.1`, zone untrust). The same address is
+configured on both nodes; only the active node's dataplane uses it.
 
-**3. Preemption is off.**
-With preemption on, the original firewall reclaimed the active role about 60
-seconds after returning, while the other firewall's plugin was still moving
-routes, and the two traded routes and the EIP back and forth. Now a restored
-firewall comes back as **standby**, and failback is deliberate: run
-`--failover-test` again, or suspend the active firewall.
+**3. Two virtual routers, because the health checks share a source range.**
+Both load balancers' health checks come from `35.191.0.0/16`. Replies to the
+internal NLB's probes must leave on trust and replies to the external NLB's
+probes on untrust, and one routing table cannot do both. So `loopback.2` and
+`ethernet1/2` sit in virtual router `trust` (with routes for the
+internal-NLB health-check ranges via the trust gateway), while `loopback.1`,
+`ethernet1/1` and `tunnel.1` sit in `default`. Each router hands the other's
+traffic over with a `next-vr` route.
 
-**4. HA configuration sync is off; use `configure.py --sync-config` instead.**
-Each firewall's static routes must use its **own** subnet's gateway (FW-A:
-`10.100.2.1`, `10.100.3.1`; FW-B: `10.100.12.1`, `10.100.13.1`). Native HA
-config sync copies the whole network config, so it overwrote the passive
-firewall's routes with the active one's, and that firewall dropped all
-traffic the moment it went active. AWS does not answer ARP for addresses
-outside a subnet (tested), so routes without a next-hop IP cannot make the
-two configs identical. Instead, `--sync-config` copies `shared` and `vsys1`
-(rules, NAT, objects, zones, profiles) from the active firewall to the
-passive one and commits there. It never copies network, HA, management or
-admin settings. `configure.py` also checks that each firewall's next hops are
-on its own subnets ("Firewall next hops").
+**4. Management-interface swap.**
+The external passthrough NLB delivers only to nic0, so on the pair nic0 is
+`ethernet1/1` (untrust) and nic1 is management (`mgmt-interface-swap` in
+`init-cfg.txt` and in the instance metadata). The branch has no load
+balancer and keeps the usual order.
 
-**5. Inbound traffic is source-NATed at the firewall.**
-The workloads' security group accepts only the VPC CIDRs. The inbound rules
-therefore translate the client's source address to the active firewall's
-trust IP, which also guarantees the reply returns through the same firewall.
+**5. Preemption is off.**
+A returning firewall that grabs the active role back while the load
+balancers are still settling on its peer makes traffic flap between the two.
+A restored firewall comes back as **standby**, and failback is deliberate:
+run `--failover-test` again, or suspend the active firewall.
+
+**6. HA configuration sync is off; use `configure.py --sync-config` instead.**
+`configure.py` manages each node's network configuration (the tunnel, its
+route, the monitor profile) on its own, so native config sync would only
+duplicate it. Instead, `--sync-config` copies `shared` and `vsys1` (rules,
+NAT, objects, zones, profiles) from the active firewall to the passive one
+and commits there. It never copies network, HA, management or admin
+settings. `configure.py` also checks that each firewall's next hops are on
+its own subnets ("Firewall next hops").
+
+**7. Inbound traffic is source-NATed at the firewall.**
+The inbound rule translates the client's source address to the active
+firewall's trust address, which guarantees the reply returns through the same
+firewall and lets the workload spokes admit only the security site's range.
 The trade-off: the web server sees the firewall, not the real client, as the
 source.
 
-**6. Existing connections do not survive a failover.**
-Each firewall source-NATs to its own untrust or trust address, so open TCP
-sessions reset and clients reconnect. New connections work as soon as the
-routes move. Long-lived agents (the SSM agent, for example) can take a
-couple of minutes to notice and reconnect.
+**8. Hub and spoke, so east-west traffic is inspected.**
+In Google Cloud, subnets in the same VPC network route to each other
+directly, and a firewall cannot be inserted between them. Each workload
+therefore has its own spoke VPC, peered to the trust VPC. The trust VPC's
+default route (next hop: the internal NLB) is exported to both spokes. VPC
+peering is not transitive, so spoke A has no route to spoke B except that
+default route, and spoke-to-spoke traffic crosses the active firewall
+(`allow-east-west`). The spokes have no default internet route of their own.
+
+**9. Existing connections may not survive a failover.**
+HA2 synchronises sessions, but the active firewall source-NATs inbound
+traffic to its own trust address, which differs per node, so those sessions
+reset and clients reconnect. New connections work as soon as the load
+balancers move.
 
 ### Branch site and tunnel
 
-**7. The tunnel is configured over the XML API, not in the bootstrap.**
+**10. The tunnel is configured over the XML API, not in the bootstrap.**
 When the pre-shared key is sent through the API, PAN-OS stores it encrypted.
 Using the API also means a pair that is already running gets the tunnel
 without being rebuilt. Each node of the pair gets its own copy of the
-tunnel's network configuration, because HA config sync is off (note 4). The
+tunnel's network configuration, because HA config sync is off (note 6). The
 tunnel policy comes out identical on both nodes, so `--sync-config` has
 nothing extra to copy.
 
-**8. The pair's end of the tunnel is the floating EIP.**
-The IKE gateway on each node of the pair names only the untrust interface as
-its local address. That interface uses DHCP and has a different IP on each
-node. The IKE ID is the floating EIP, which belongs to whichever node is
-active. The branch therefore always peers with the same public address,
-and a failover needs no change at the branch.
+**11. The pair's end of the tunnel is the floating IP.**
+The IKE gateway on each node of the pair uses `loopback.1` (the floating IP)
+as its local address and IKE ID. The branch therefore always peers with the
+same public address, and a failover needs no change at the branch.
 
-**9. NAT traversal, public IKE IDs, and a two-way IKE rule.**
-Both ends sit behind AWS 1:1 NAT: each firewall only knows its private
-address. NAT-T is on at both ends, and each end identifies itself by its
-public IP. The default ID would be the private address, which the peer
-would not accept. The same NAT shapes `allow-ike`: a firewall's own IKE
-packets are checked against its security policy too, and they leave from its
-**private** untrust address, while the peer's arrive from its **public** one.
-A rule that allows only the peer's address blocks the firewall's own
-initiation, so `allow-ike` lists both addresses as source and destination
-(found on the first live deploy: the branch's IKE hit `deny-all`).
+**12. NAT traversal, public IKE IDs, and a two-way IKE rule.**
+The branch sits behind Google Cloud's 1:1 NAT: it only knows its private
+untrust address, so it identifies itself by its public IP (the default ID
+would be the private address, which the pair would not accept). NAT-T is on
+at both ends. The same NAT shapes `allow-ike`: a firewall's own IKE packets
+are checked against its security policy too. The branch's leave from its
+**private** untrust address, the pair's from the floating IP, and the peer's
+arrive from its **public** one, so `allow-ike` lists the peer's address and
+this firewall's own IKE source as both source and destination.
 
-**10. Both ends monitor the tunnel; the pair's monitor is what recovers a
-failover.** HA2 copies the active firewall's IPsec SAs to the passive one,
-including the active firewall's **private** local address. Within one AZ the
-two would share that address; across AZs they cannot, so after a failover
-the new active firewall holds SAs that send from its peer's address, and AWS
-drops every packet. Inbound tunnel traffic still decrypts, so the SAs look
-up. IKE SAs are not copied, though. When the new active firewall's tunnel
-monitor fails (about 15 s: 5 pings 3 s apart), it has no IKE SA to rekey
-inside, so it negotiates a fresh one from its **own** address, and the
-branch accepts it in place of its stale one.
-
-This was found by testing. With only the branch monitoring, the branch kept
-retrying inside its stale IKE SA, and the tunnel stayed down until dead-peer
-detection expired it: about 10 minutes, in two runs. Switching the branch's
-monitor action from wait-recover to fail-over made no difference. With the
-pair monitoring too, the tunnel was back about 35 s after the failover
-(FW-A active at 13:55:53, fresh IKE SA from its own address at 13:56:25).
-A passive firewall's monitor sits idle, because its data interfaces are down.
+**13. Both ends monitor the tunnel.**
+HA2 copies the active firewall's IPsec SAs to the passive one. Their local
+address is the floating IP, which the new active firewall also owns, so they
+are expected to keep working after a failover. IKE SAs are not copied,
+though. If the inherited SAs do not carry traffic, the new active firewall's
+tunnel monitor fails (about 15 s: 5 pings 3 s apart) and, with no IKE SA to
+rekey inside, it negotiates a fresh one, which the branch accepts in place
+of its stale one. With only the branch monitoring, a branch can keep
+retrying inside a stale IKE SA until dead-peer detection expires it (about
+10 minutes). A passive firewall's monitor sits idle, because its dataplane
+is down.
 
 ---
 
@@ -414,19 +448,20 @@ python3 scripts/configure.py --sync-config
 
 It refuses to run if the passive firewall has uncommitted changes, warns if
 the active one does (only committed config is copied), and skips the commit
-when the two already match. Network settings (interfaces, virtual router,
-IPsec) are per-firewall: change those on each firewall individually and keep
-each firewall's next hops on its own subnets.
+when the two already match. Network settings (interfaces, virtual routers,
+IPsec) are per-firewall: change those on each firewall individually.
 
 **Changing policy at the branch.** The branch firewall is standalone: change
 it directly and commit. Nothing is synced to or from it.
 
 **Changing the bootstrap.** `bootstrap.xml` is read only at a firewall's
-first boot. Editing the template and applying updates the files in S3 but not
-a running firewall. To rebuild firewalls with a new bootstrap:
-`terraform apply -replace='aws_instance.fw["a"]' -replace='aws_instance.fw["b"]'`
-for the pair, `-replace='aws_instance.branch_fw[0]'` for the branch. Then run
-`configure.py` again to restore the tunnel and content updates.
+first boot. Editing the template and applying updates the files in Cloud
+Storage but not a running firewall. To rebuild firewalls with a new
+bootstrap:
+`terraform apply -replace='google_compute_instance.fw["a"]' -replace='google_compute_instance.fw["b"]'`
+for the pair, `-replace='google_compute_instance.branch_fw[0]'` for the
+branch. Then run `configure.py` again to restore the tunnel and content
+updates.
 
 **Changing the pre-shared key.** `configure.py` sets the key when it creates
 an IKE gateway, but cannot compare it later because PAN-OS stores it
@@ -434,17 +469,29 @@ encrypted. To change it, set `ipsec_psk`, delete the IKE gateways (`branch-gw`
 on both nodes of the pair, `hub-gw` at the branch), and re-run
 `configure.py`.
 
-**Terraform after a failover is safe.** The workload routes, the floating
-EIP's placement, and the ENIs' security groups all carry `ignore_changes`, so
-`terraform apply` never undoes a failover. That is intentional, not drift.
+**Terraform after a failover is safe.** Nothing in Terraform's state records
+which firewall is active: the load balancers decide that from health checks.
+`terraform apply` never undoes a failover.
 
 **Leaving out the branch.** Set `deploy_branch = false`. On an existing
 deploy that removes the branch infrastructure; the tunnel configuration stays
 on the pair until you delete it.
 
+**Reaching the test workloads.** They have no public IP. Use IAP TCP
+forwarding with OS Login:
+
+```bash
+gcloud compute ssh panw-ha-workload-a --zone us-central1-a --tunnel-through-iap
+```
+
+Your account needs `roles/iap.tunnelResourceAccessor` and an OS Login role
+(`roles/compute.osAdminLogin`); project owners have both. IAP reaches the VM
+directly, not through the firewalls, so it works even when the data path is
+broken.
+
 **Management access.** Two variables control who can reach the management
-interfaces of all three firewalls, and both feed the security groups and the
-firewalls' own PAN-OS `permitted-ip` list:
+interfaces of all three firewalls, and both feed the VPC firewall rules and
+the firewalls' own PAN-OS `permitted-ip` list:
 
 | Variable | Default | Allows |
 |---|---|---|
@@ -453,16 +500,12 @@ firewalls' own PAN-OS `permitted-ip` list:
 
 The wide default exists because corporate egress through Prisma Access uses a
 different public IP per destination, so the address a firewall sees cannot be
-predicted. Narrow it to `/32`s for anything long-lived. If your AWS account
-runs security auto-remediation (for example Xpanse/XSOAR), expect it to
-replace any management security group allowing `0.0.0.0/0` on SSH or HTTPS
-with a copy minus that rule (`<group>-ar-NNN`), within a couple of hours. The ENIs
-ignore security-group changes, so Terraform will not fight it, and **SSM port
-forwarding** (see the deployment guide) always works as a fallback because it
-needs no inbound rules.
+predicted. Narrow it to `/32`s for anything long-lived. The firewalls' serial
+console (`gcloud compute connect-to-serial-port <name> --zone <zone>`) is
+enabled as a fallback that needs no network access to the firewall.
 
 **Credentials.** The PAN-OS superuser on all three firewalls is `pandmin`;
-its password is in `.secrets/admin_password`. The AMI's built-in `admin`
+its password is in `.secrets/admin_password`. The image's built-in `admin`
 account is kept as a **key-only** superuser (`.secrets/panw-ha-key.pem`), so
 a bad password can never lock you out.
 
@@ -478,46 +521,45 @@ code from its bootstrap package at first boot.
 
 `terraform.tfvars` is git-ignored, so the codes stay out of version control.
 `deploy.sh` refuses to run a BYOL deploy without `panos_auth_codes`, warns
-when the branch is reusing it, and checks the Marketplace subscription with
-a `RunInstances --dry-run` before planning. Replacing a firewall does not
-release its license: deactivate old serial numbers in the Palo Alto support
-portal or the code may run out of seats. Antivirus and WildFire content
-updates need the matching subscriptions on the branch's license; without
-them `configure.py` installs Applications and Threats only and says so.
+when the branch is reusing it, and checks that the VM-Series image
+(`vmseries-flex-<license_type>-11215` in `paloaltonetworksgcp-public`)
+exists before planning. Replacing a firewall does not release its license:
+deactivate old serial numbers in the Palo Alto support portal or the code may
+run out of seats. Antivirus and WildFire content updates need the matching
+subscriptions on the license; without them `configure.py` installs
+Applications and Threats only and says so.
 
 ### Cost
 
 | Part | Resources | Roughly |
 |---|---|---|
-| Security VPC | 2 × `m5.4xlarge`, 2 × `t3.micro`, 3 EIPs | $1.60 per hour |
-| Branch VPC | 1 × `m5.4xlarge`, 1 × `t3.micro`, 2 EIPs | $0.80 per hour |
-| **Total** | | **$2.40 per hour (about $58 per day)** |
+| Security site | 2 × `n2-standard-16`, 2 × `e2-small`, 2 load balancers, 3 static IPs | $1.65 per hour |
+| Branch site | 1 × `n2-standard-16`, 1 × `e2-small`, 2 static IPs | $0.80 per hour |
+| **Total** | | **about $2.45 per hour (about $59 per day)** |
 
-Licensing is extra. The account needs 54 vCPUs of standard on-demand quota
-(`deploy.sh` checks). `./destroy.sh` removes everything.
+These are approximate on-demand list prices for `us-central1`; licensing is
+extra. The build needs 52 vCPUs of regional CPU and N2 quota (`deploy.sh`
+checks). `./destroy.sh` removes everything.
 
 ---
 
 ## Known trade-offs
 
-- **About 10 to 30 seconds of failover** (10 to 12 seconds measured), compared
-  with a few seconds behind a Gateway Load Balancer, because recovery waits
-  on AWS API calls. The tunnel takes longer, about 35 seconds measured,
-  because the new active firewall first has to detect that its inherited SAs
-  are unusable (design note 10).
+- **Failover waits on health checks**: about 6 seconds to detect, plus
+  however long PAN-OS takes to promote the passive node. The tunnel may take
+  longer if the inherited SAs have to be renegotiated (design note 13).
 - **Half the pair's capacity idles**: the passive firewall passes no traffic.
 - **Two firewalls in the pair, no horizontal scaling.**
-- **Policy sync is a command, not automatic** (see design note 4). Panorama,
-  with a per-firewall template variable for the gateways, is the
-  fully managed alternative, and would also manage the branch.
-- **One branch, one tunnel.** Adding branches means another VPC, firewall,
-  IKE gateway and tunnel interface per site.
+- **Policy sync is a command, not automatic** (see design note 6). Panorama
+  is the fully managed alternative, and would also manage the branch.
+- **One branch, one tunnel.** Adding branches means more VPC networks, a
+  firewall, an IKE gateway and a tunnel interface per site.
 
 The reasons to choose this model are a single, predictable public IP (as a
 fixed IPsec tunnel endpoint, which the branch site demonstrates) and HA2
-session-state replication. If neither matters, Gateway Load Balancer with
-active/active firewalls is usually the better fit, and most of this VPC
-layout would carry over.
+session-state replication. If neither matters, active/active firewalls
+behind the same load balancers (or an autoscaled managed instance group) are
+usually the better fit, and most of this network layout would carry over.
 
 ---
 
@@ -530,21 +572,22 @@ deploy.sh                      pre-flight checks, plan/apply, then configure.py
 destroy.sh                     guarded teardown
 versions.tf                    Terraform and provider versions
 variables.tf                   all inputs, with validation
-main.tf                        locals, AMI lookup, addressing, credentials
-vpc.tf                         security VPC, subnets, route tables
-security_groups.tf             security VPC per-interface security groups
-iam.tf                         HA pair and workload IAM roles
-bootstrap.tf                   S3 bootstrap bucket and the pair's rendered configs
-firewalls.tf                   HA pair ENIs, EIPs, firewall instances
-workloads.tf                   security VPC test servers
-branch.tf                      branch VPC, firewall, test server, IAM and bootstrap (deploy_branch)
+main.tf                        locals, image lookup, addressing, credentials
+vpc.tf                         security site VPC networks, subnets, spokes, peering, routes
+vpc_firewall_rules.tf          security site VPC firewall rules
+service_accounts.tf            HA pair and workload service accounts
+bootstrap.tf                   Cloud Storage bootstrap buckets and the pair's rendered configs
+firewalls.tf                   HA pair addresses and firewall instances
+load_balancers.tf              external NLB (floating IP) and internal NLB (next hop)
+workloads.tf                   security site test servers
+branch.tf                      branch networks, firewall, test server, service account and bootstrap (deploy_branch)
 outputs.tf                     outputs, including configure_inputs for configure.py
 templates/init-cfg.txt.tftpl          PAN-OS bootstrap parameters (all three firewalls)
 templates/bootstrap.xml.tftpl         HA pair configuration applied at first boot
 templates/branch-bootstrap.xml.tftpl  branch firewall configuration applied at first boot
 scripts/configure.py           post-deploy config, content updates, IPsec tunnel, verification, failover test, policy sync
-scripts/watch-failover.sh      read-only live route-table watcher
-scripts/workload-web.sh        test web server (workload user_data)
+scripts/watch-failover.sh      read-only live load-balancer health watcher
+scripts/workload-web.sh        test web server (workload startup script)
 scripts/sha512_crypt.py        SHA-crypt for the PAN-OS password hash ($5$ SHA-256 is what PAN-OS accepts)
 scripts/phash_helper.py        Terraform external data source wrapping the above
 ```

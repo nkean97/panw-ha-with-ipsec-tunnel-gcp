@@ -3,17 +3,18 @@
 # on first run if this file has not been copied.
 ###############################################################################
 
-region             = "us-east-2"
-availability_zones = ["us-east-2a", "us-east-2b"]
-name_prefix        = "panw-ha"
+project_id  = "YOUR-PROJECT-ID"
+region      = "us-central1"
+zones       = ["us-central1-a", "us-central1-b"]
+name_prefix = "panw-ha"
 
 # ---------------------------------------------------------------------------
-# Who may reach the firewall management interfaces. Both lists feed the AWS
-# security group AND the firewall's own PAN-OS permitted-ip list.
+# Who may reach the firewall management interfaces. Both lists feed the VPC
+# firewall rules AND the firewall's own PAN-OS permitted-ip list.
 #
 # mgmt_allowed_cidrs: HTTPS + SSH. deploy.sh writes your detected public IP.
 # ["0.0.0.0/0"] is accepted (it removes the permitted-ip list entirely) but
-# opens management to the internet; account auto-remediation may revert it.
+# opens management to the internet.
 # ---------------------------------------------------------------------------
 mgmt_allowed_cidrs = ["203.0.113.10/32"]
 
@@ -22,14 +23,12 @@ mgmt_allowed_cidrs = ["203.0.113.10/32"]
 # admin_workstation_cidrs = ["203.0.113.10/32"]
 
 # ---------------------------------------------------------------------------
-# Licensing
+# Licensing (selects the image vmseries-flex-<license_type>-<version>)
 #
 #   byol    - uses the auth code in panos_auth_codes below (required)
-#   bundle1 - hourly PAYG, Threat Prevention only
-#   bundle2 - hourly PAYG, Threat + WildFire + URL + GlobalProtect + DNS
-#
-# This account is already subscribed to the BYOL listing; deploy.sh verifies
-# that with a RunInstances dry-run before planning.
+#   bundle1 - pay-as-you-go, Threat Prevention
+#   bundle2 - pay-as-you-go, Threat + WildFire + URL + DNS + GlobalProtect
+#   bundle3 - pay-as-you-go, bundle2 plus more subscriptions
 # ---------------------------------------------------------------------------
 license_type = "byol"
 
@@ -40,17 +39,17 @@ panos_auth_codes = "YOUR-AUTH-CODE"
 # ---------------------------------------------------------------------------
 # Image and sizing
 # ---------------------------------------------------------------------------
-# Keep panos_config_version aligned with the major.minor you pin here, or
+# Keep panos_config_version aligned with the major.minor of panos_version, or
 # PAN-OS will reject bootstrap.xml on load.
-panos_version_filter = "PA-VM-AWS-11.2.15-*"
+panos_version        = "11.2.15"
 panos_config_version = "11.2.0"
 # Must be at least as large as the VM-Series model the auth code licenses, or
 # PAN-OS refuses the license and never finishes booting.
-instance_type        = "m5.4xlarge"
-root_volume_size     = 60
+machine_type   = "n2-standard-16"
+boot_disk_size = 60
 
-# Pin an exact AMI instead of the Marketplace lookup:
-# ami_id = "ami-051d766b3ab7bc0dd"
+# Pin an exact image instead of the license_type/panos_version lookup:
+# image = "projects/paloaltonetworksgcp-public/global/images/vmseries-flex-byol-11215"
 
 # ---------------------------------------------------------------------------
 # PAN-OS admin
@@ -60,21 +59,17 @@ admin_username = "pandmin"
 # admin_password = ""
 
 ha_group_id = 10
-timezone    = "US/Eastern"
+timezone    = "US/Central"
 
 # ---------------------------------------------------------------------------
 # Networking
 # ---------------------------------------------------------------------------
 vpc_cidr = "10.100.0.0/16"
 
-# /24 offsets within vpc_cidr, [AZ-A, AZ-B].
-# subnet_offsets = {
-#   mgmt     = [0, 10]
-#   ha2      = [1, 11]
-#   untrust  = [2, 12]
-#   trust    = [3, 13]
-#   workload = [20, 21]
-# }
+# /24 offsets within vpc_cidr. One regional subnet per firewall role, and one
+# per workload spoke.
+# subnet_offsets   = { mgmt = 0, ha2 = 1, untrust = 2, trust = 3 }
+# workload_offsets = [20, 21]
 
 # ---------------------------------------------------------------------------
 # Inbound publishing through the floating IP. scripts/configure.py creates
@@ -86,24 +81,24 @@ inbound_target_ip   = ""             # empty = first test workload
 inbound_service     = "service-http" # PAN-OS service object (TCP 80)
 
 # ---------------------------------------------------------------------------
-# Test workloads (one per AZ, reachable via SSM Session Manager)
+# Test workloads (one per spoke VPC, reached over IAP)
 # ---------------------------------------------------------------------------
-deploy_test_workloads  = true
-workload_instance_type = "t3.micro"
+deploy_test_workloads = true
+workload_machine_type = "e2-small"
 
 # ---------------------------------------------------------------------------
-# Branch site: a third firewall in its own VPC, IPsec to the HA pair's
-# floating IP. configure.py installs its content updates and the tunnel.
+# Branch site: a third firewall in its own VPC networks, IPsec to the HA
+# pair's floating IP. configure.py installs its content updates and the tunnel.
 # ---------------------------------------------------------------------------
 deploy_branch   = true
 branch_vpc_cidr = "10.200.0.0/16" # must not overlap vpc_cidr
-# branch_instance_type = ""       # empty = instance_type
+# branch_machine_type = ""        # empty = machine_type
 # Its own auth code. Leave unset to reuse panos_auth_codes, which then has to
 # cover three instances.
 # branch_auth_codes = "YOUR-BRANCH-AUTH-CODE"
 # ipsec_psk = ""                  # empty = generated into ./.secrets/ipsec_psk
 
-tags = {
-  Owner       = "network-security"
-  Environment = "lab"
+labels = {
+  owner       = "network-security"
+  environment = "lab"
 }

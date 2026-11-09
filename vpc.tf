@@ -1,167 +1,120 @@
 ###############################################################################
-# VPC, subnets, gateways, route tables
+# VPC networks, subnets, routes
+#
+# One VPC network per firewall NIC (Google Cloud requires each NIC of a VM to
+# be in a different network), plus two workload spokes:
+#
+#   untrust  nic0  internet side; the external NLB (floating IP) lands here
+#   mgmt     nic1  management, HA1, licensing and content updates
+#   trust    nic2  inside; the internal NLB (workload next hop) lands here
+#   ha2      nic3  HA2 session-state sync
+#   spoke-a/b      test workloads, peered to trust
+#
+# Hub and spoke: the trust VPC exports its default route (next hop = the
+# internal NLB) to both spokes over VPC peering. Peering is not transitive, so
+# spoke A has no route to spoke B except that default route: east-west
+# traffic between the spokes goes through the active firewall.
 ###############################################################################
 
-resource "aws_vpc" "this" {
-  cidr_block           = var.vpc_cidr
-  enable_dns_support   = true
-  enable_dns_hostnames = true
+resource "google_compute_network" "hub" {
+  for_each = local.subnet_cidrs
 
-  tags = { Name = "${var.name_prefix}-vpc" }
+  name                    = "${var.name_prefix}-${each.key}"
+  auto_create_subnetworks = false
+  routing_mode            = "REGIONAL"
 }
 
-resource "aws_internet_gateway" "this" {
-  vpc_id = aws_vpc.this.id
-  tags   = { Name = "${var.name_prefix}-igw" }
+resource "google_compute_subnetwork" "hub" {
+  for_each = local.subnet_cidrs
+
+  name          = "${var.name_prefix}-${each.key}"
+  network       = google_compute_network.hub[each.key].id
+  region        = var.region
+  ip_cidr_range = each.value
+
+  # The test workloads have no external IPs; this keeps Google APIs reachable
+  # from the firewalls' subnets without depending on the dataplane.
+  private_ip_google_access = true
 }
 
 # ---------------------------------------------------------------------------
-# Subnets: one per (role, AZ) pair.
+# Workload spokes. No default internet route: their only way out is the
+# default route imported from the trust VPC, i.e. the firewall pair.
 # ---------------------------------------------------------------------------
-locals {
-  subnet_defs = merge([
-    for role, cidrs in local.subnet_cidrs : {
-      for idx, cidr in cidrs :
-      "${role}-${idx}" => {
-        role = role
-        idx  = idx
-        cidr = cidr
-        az   = local.azs[idx]
-      }
-    }
-  ]...)
+resource "google_compute_network" "spoke" {
+  count = length(local.workload_cidrs)
+
+  name                            = "${var.name_prefix}-spoke-${["a", "b"][count.index]}"
+  auto_create_subnetworks         = false
+  routing_mode                    = "REGIONAL"
+  delete_default_routes_on_create = true
 }
 
-resource "aws_subnet" "this" {
-  for_each = local.subnet_defs
+resource "google_compute_subnetwork" "spoke" {
+  count = length(local.workload_cidrs)
 
-  vpc_id            = aws_vpc.this.id
-  cidr_block        = each.value.cidr
-  availability_zone = each.value.az
+  name                     = "${var.name_prefix}-spoke-${["a", "b"][count.index]}"
+  network                  = google_compute_network.spoke[count.index].id
+  region                   = var.region
+  ip_cidr_range            = local.workload_cidrs[count.index]
+  private_ip_google_access = true
+}
 
-  tags = {
-    Name = "${var.name_prefix}-${each.value.role}-${each.value.az}"
-    Role = each.value.role
-  }
+# Trust exports its custom routes (the default route via the internal NLB);
+# each spoke imports them. Peering operations on one network must not run
+# concurrently, so spoke B's peering waits for spoke A's.
+resource "google_compute_network_peering" "trust_to_spoke_a" {
+  name                 = "${var.name_prefix}-trust-to-spoke-a"
+  network              = google_compute_network.hub["trust"].self_link
+  peer_network         = google_compute_network.spoke[0].self_link
+  export_custom_routes = true
+}
+
+resource "google_compute_network_peering" "spoke_a_to_trust" {
+  name                 = "${var.name_prefix}-spoke-a-to-trust"
+  network              = google_compute_network.spoke[0].self_link
+  peer_network         = google_compute_network.hub["trust"].self_link
+  import_custom_routes = true
+
+  depends_on = [google_compute_network_peering.trust_to_spoke_a]
+}
+
+resource "google_compute_network_peering" "trust_to_spoke_b" {
+  name                 = "${var.name_prefix}-trust-to-spoke-b"
+  network              = google_compute_network.hub["trust"].self_link
+  peer_network         = google_compute_network.spoke[1].self_link
+  export_custom_routes = true
+
+  depends_on = [google_compute_network_peering.spoke_a_to_trust]
+}
+
+resource "google_compute_network_peering" "spoke_b_to_trust" {
+  name                 = "${var.name_prefix}-spoke-b-to-trust"
+  network              = google_compute_network.spoke[1].self_link
+  peer_network         = google_compute_network.hub["trust"].self_link
+  import_custom_routes = true
+
+  depends_on = [google_compute_network_peering.trust_to_spoke_b]
 }
 
 ###############################################################################
-# Route tables
+# Routes
 #
-#  mgmt    -> IGW   (licensing, content updates, admin access)
-#  untrust -> IGW   (firewall's internet-facing side)
-#  ha2     -> local only (HA2 is routed VPC-internal traffic)
-#  trust   -> local only (firewall's inside leg talks to the VPC)
-#  workload-> firewall trust ENI  <-- THESE are what the AWS plugin rewrites
+#  untrust, mgmt -> default internet gateway (created with the network)
+#  ha2           -> subnet only
+#  trust         -> 0.0.0.0/0 via the internal NLB  <-- exported to the spokes
+#
+# The internal NLB only forwards to healthy backends, and only the ACTIVE
+# firewall passes its health check, so this one route always points at the
+# active firewall. Nothing rewrites it on failover.
 ###############################################################################
 
-# ---- mgmt ------------------------------------------------------------------
-resource "aws_route_table" "mgmt" {
-  vpc_id = aws_vpc.this.id
-  tags   = { Name = "${var.name_prefix}-rt-mgmt" }
-}
-
-resource "aws_route" "mgmt_default" {
-  route_table_id         = aws_route_table.mgmt.id
-  destination_cidr_block = "0.0.0.0/0"
-  gateway_id             = aws_internet_gateway.this.id
-}
-
-resource "aws_route_table_association" "mgmt" {
-  for_each = { for k, v in local.subnet_defs : k => v if v.role == "mgmt" }
-
-  subnet_id      = aws_subnet.this[each.key].id
-  route_table_id = aws_route_table.mgmt.id
-}
-
-# ---- untrust ---------------------------------------------------------------
-resource "aws_route_table" "untrust" {
-  vpc_id = aws_vpc.this.id
-  tags   = { Name = "${var.name_prefix}-rt-untrust" }
-}
-
-resource "aws_route" "untrust_default" {
-  route_table_id         = aws_route_table.untrust.id
-  destination_cidr_block = "0.0.0.0/0"
-  gateway_id             = aws_internet_gateway.this.id
-}
-
-resource "aws_route_table_association" "untrust" {
-  for_each = { for k, v in local.subnet_defs : k => v if v.role == "untrust" }
-
-  subnet_id      = aws_subnet.this[each.key].id
-  route_table_id = aws_route_table.untrust.id
-}
-
-# ---- ha2 + trust (VPC-local only) -----------------------------------------
-resource "aws_route_table" "internal" {
-  vpc_id = aws_vpc.this.id
-  tags   = { Name = "${var.name_prefix}-rt-internal" }
-}
-
-resource "aws_route_table_association" "internal" {
-  for_each = {
-    for k, v in local.subnet_defs : k => v if contains(["ha2", "trust"], v.role)
-  }
-
-  subnet_id      = aws_subnet.this[each.key].id
-  route_table_id = aws_route_table.internal.id
-}
-
-# ---- workload --------------------------------------------------------------
-# One route table per AZ. Both initially point at FW-A's trust ENI; the PAN-OS
-# AWS plugin repoints them at FW-B on failover.
-#
-# `lifecycle.ignore_changes` on network_interface_id is deliberate: after a
-# failover the live target is FW-B's ENI, and Terraform must not revert it on
-# the next apply.
-resource "aws_route_table" "workload" {
-  count = length(local.azs)
-
-  vpc_id = aws_vpc.this.id
-
-  tags = {
-    Name = "${var.name_prefix}-rt-workload-${local.azs[count.index]}"
-    # Consumed by the AWS plugin / failover automation to find these tables.
-    PanwHaFailover = "true"
-  }
-}
-
-resource "aws_route" "workload_default" {
-  count = length(local.azs)
-
-  route_table_id         = aws_route_table.workload[count.index].id
-  destination_cidr_block = "0.0.0.0/0"
-  network_interface_id   = aws_network_interface.fw["a-trust"].id
-
-  lifecycle {
-    ignore_changes = [network_interface_id]
-  }
-}
-
-# East-west: force cross-AZ workload traffic through the firewall. These are
-# more specific than the VPC local route, which AWS permits.
-resource "aws_route" "workload_east_west" {
-  count = length(local.azs)
-
-  route_table_id = aws_route_table.workload[count.index].id
-  # AZ-A's table gets a route to AZ-B's workload CIDR, and vice versa.
-  destination_cidr_block = local.subnet_cidrs["workload"][1 - count.index]
-  network_interface_id   = aws_network_interface.fw["a-trust"].id
-
-  lifecycle {
-    ignore_changes = [network_interface_id]
-  }
-}
-
-resource "aws_route_table_association" "workload" {
-  for_each = { for k, v in local.subnet_defs : k => v if v.role == "workload" }
-
-  subnet_id      = aws_subnet.this[each.key].id
-  route_table_id = aws_route_table.workload[each.value.idx].id
-}
-
-locals {
-  # Route tables the firewall must be able to rewrite on failover.
-  failover_route_table_ids = aws_route_table.workload[*].id
+resource "google_compute_route" "trust_default" {
+  name         = "${var.name_prefix}-trust-default-via-fw"
+  network      = google_compute_network.hub["trust"].id
+  dest_range   = "0.0.0.0/0"
+  next_hop_ilb = google_compute_forwarding_rule.trust.id
+  # Beats the network's own default internet route (priority 1000) inside the
+  # trust VPC; that route is never exported over peering.
+  priority = 100
 }

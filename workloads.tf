@@ -1,51 +1,59 @@
 ###############################################################################
 # Test workloads
 #
-# One Amazon Linux 2023 instance per AZ in the workload subnets, managed via
-# SSM Session Manager (no inbound SSH, no key handling). Their only path to
-# the internet - including to the SSM endpoints - is through the firewall pair,
-# so "can I open a session?" is itself an end-to-end data-path test.
+# One Debian VM per spoke VPC, one per zone, with no external IP. Their only
+# path to the internet, to each other and to the branch is the default route
+# imported from the trust VPC: the active firewall. Administration is over
+# Identity-Aware Proxy TCP forwarding with OS Login (gcloud compute ssh
+# --tunnel-through-iap), which reaches the VM directly and needs no firewall.
 ###############################################################################
 
-data "aws_ssm_parameter" "al2023" {
-  count = var.deploy_test_workloads ? 1 : 0
-  name  = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64"
-}
+resource "google_compute_instance" "workload" {
+  count = var.deploy_test_workloads ? length(local.workload_cidrs) : 0
 
-resource "aws_instance" "workload" {
-  count = var.deploy_test_workloads ? length(local.azs) : 0
+  name         = "${var.name_prefix}-workload-${["a", "b"][count.index]}"
+  zone         = local.zones[count.index]
+  machine_type = var.workload_machine_type
 
-  ami                    = data.aws_ssm_parameter.al2023[0].value
-  instance_type          = var.workload_instance_type
-  subnet_id              = aws_subnet.this["workload-${count.index}"].id
-  vpc_security_group_ids = [aws_security_group.workload.id]
-  iam_instance_profile   = aws_iam_instance_profile.workload[0].name
-  key_name               = aws_key_pair.fw.key_name
-
-  # Test web server on :80 showing this instance's private IP, ID and AZ from
-  # IMDSv2. Python ships with AL2023, so nothing is downloaded: at first boot
-  # the firewalls are usually not passing traffic yet, which is what broke the
-  # earlier `dnf install nginx`.
-  user_data = file("${path.module}/scripts/workload-web.sh")
-
-  metadata_options {
-    http_endpoint = "enabled"
-    http_tokens   = "required"
+  boot_disk {
+    initialize_params {
+      image = "debian-cloud/debian-12"
+    }
   }
 
-  root_block_device {
-    encrypted = true
+  network_interface {
+    subnetwork = google_compute_subnetwork.spoke[count.index].id
+    network_ip = cidrhost(local.workload_cidrs[count.index], var.host_index)
   }
 
-  tags = { Name = "${var.name_prefix}-workload-${local.azs[count.index]}" }
+  # Test web server on :80 showing this VM's private IP, name and zone from
+  # the metadata server. Python ships with Debian, so nothing is downloaded:
+  # at first boot the firewalls are usually not passing traffic yet.
+  metadata = {
+    enable-oslogin = "TRUE"
+    startup-script = file("${path.module}/scripts/workload-web.sh")
+  }
 
-  # The SSM parameter tracks the newest AL2023 image; without this every AMI
-  # release would rebuild the test workloads on the next apply. user_data only
-  # runs at first boot, so a change would just stop/start running instances;
-  # push it to existing ones with SSM instead (see scripts/workload-web.sh).
+  service_account {
+    email  = google_service_account.workload[0].email
+    scopes = ["cloud-platform"]
+  }
+
+  shielded_instance_config {
+    enable_secure_boot = true
+  }
+
+  allow_stopping_for_update = true
+
+  # debian-12 tracks the newest image; without this every image release would
+  # rebuild the test workloads on the next apply.
   lifecycle {
-    ignore_changes = [ami, user_data]
+    ignore_changes = [boot_disk[0].initialize_params[0].image]
   }
 
-  depends_on = [aws_instance.fw]
+  depends_on = [
+    google_compute_instance.fw,
+    google_compute_network_peering.spoke_a_to_trust,
+    google_compute_network_peering.spoke_b_to_trust,
+  ]
 }

@@ -1,10 +1,10 @@
 terraform {
-  required_version = ">= 1.7.0" # removed blocks (firewalls.tf)
+  required_version = ">= 1.7.0"
 
   required_providers {
-    aws = {
-      source  = "hashicorp/aws"
-      version = "~> 5.60"
+    google = {
+      source  = "hashicorp/google"
+      version = "~> 8.0"
     }
     random = {
       source  = "hashicorp/random"
@@ -25,13 +25,12 @@ terraform {
   }
 }
 
-provider "aws" {
-  region = var.region
+provider "google" {
+  project = var.project_id
+  region  = var.region
 
-  default_tags {
-    tags = merge(var.tags, {
-      Project   = var.name_prefix
-      ManagedBy = "terraform"
-    })
-  }
+  default_labels = merge(var.labels, {
+    project    = var.name_prefix
+    managed-by = "terraform"
+  })
 }

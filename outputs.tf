@@ -4,12 +4,12 @@
 
 output "firewall_management_urls" {
   description = "PAN-OS web UI / XML API endpoints."
-  value       = { for k, fw in local.firewalls : fw.name => "https://${aws_eip.mgmt[k].public_ip}" }
+  value       = { for k, fw in local.firewalls : fw.name => "https://${google_compute_address.mgmt_public[k].address}" }
 }
 
 output "firewall_management_ips" {
   description = "Public management IPs, keyed by firewall name."
-  value       = { for k, fw in local.firewalls : fw.name => aws_eip.mgmt[k].public_ip }
+  value       = { for k, fw in local.firewalls : fw.name => google_compute_address.mgmt_public[k].address }
 }
 
 output "firewall_private_mgmt_ips" {
@@ -28,31 +28,35 @@ output "admin_password_file" {
 }
 
 output "ssh_private_key_file" {
-  description = "Local SSH private key for the firewalls and workloads (mode 0600)."
+  description = "Local SSH private key for the PAN-OS admin account (mode 0600)."
   value       = local_sensitive_file.ssh_key.filename
 }
 
 output "floating_service_ip" {
   description = <<-EOT
-    The public IP that moves between nodes on failover: inbound/published
-    address, fixed IPSec tunnel endpoint, and the egress (SNAT) address.
+    The public IP that follows the active firewall (external passthrough NLB):
+    inbound/published address, fixed IPsec tunnel endpoint, and the egress
+    (SNAT) address.
   EOT
-  value       = aws_eip.floating.public_ip
+  value       = google_compute_address.floating.address
 }
 
-output "trust_eni_ids" {
-  description = "Trust ENIs. These are the route-table next hops that swap on failover."
-  value       = { for k, fw in local.firewalls : fw.name => aws_network_interface.fw["${k}-trust"].id }
+output "trust_lb_ip" {
+  description = "Internal NLB address: the next hop of the workloads' default route."
+  value       = local.trust_lb_ip
 }
 
-output "untrust_eni_ids" {
-  description = "Untrust ENIs (the floating EIP moves between these)."
-  value       = { for k, fw in local.firewalls : fw.name => aws_network_interface.fw["${k}-untrust"].id }
+output "backend_services" {
+  description = "The two load balancers' backend services. Their health shows which firewall is active."
+  value = {
+    untrust = google_compute_region_backend_service.untrust.name
+    trust   = google_compute_region_backend_service.trust.name
+  }
 }
 
-output "failover_route_table_ids" {
-  description = "Route tables the firewall rewrites on failover. Feed these to the AWS plugin."
-  value       = local.failover_route_table_ids
+output "project_id" {
+  description = "Project the stack is deployed in."
+  value       = var.project_id
 }
 
 output "region" {
@@ -60,34 +64,35 @@ output "region" {
   value       = var.region
 }
 
-output "vpc_id" {
-  value       = aws_vpc.this.id
-  description = "Security VPC ID."
+output "networks" {
+  description = "Security site VPC networks, keyed by role."
+  value = merge(
+    { for k, n in google_compute_network.hub : k => n.name },
+    { for i, n in google_compute_network.spoke : "spoke-${["a", "b"][i]}" => n.name },
+  )
 }
 
-output "subnet_ids" {
-  description = "All subnets, keyed by <role>-<az-index>."
-  value       = { for k, s in aws_subnet.this : k => s.id }
+output "bootstrap_buckets" {
+  description = "Cloud Storage buckets holding the bootstrap packages, keyed by firewall name."
+  value = merge(
+    { for k, fw in local.firewalls : fw.name => google_storage_bucket.bootstrap[k].name },
+    var.deploy_branch ? { (local.branch_name) = google_storage_bucket.branch_bootstrap[0].name } : {},
+  )
 }
 
-output "bootstrap_bucket" {
-  description = "S3 bucket holding the bootstrap packages."
-  value       = aws_s3_bucket.bootstrap.id
+output "image" {
+  description = "VM-Series image in use."
+  value       = local.image
 }
 
-output "ami_id" {
-  description = "VM-Series AMI in use."
-  value       = local.ami_id
-}
-
-output "workload_instance_ids" {
-  description = "Test workload instance IDs (connect with: aws ssm start-session --target <id>)."
-  value       = var.deploy_test_workloads ? aws_instance.workload[*].id : []
+output "workload_instances" {
+  description = "Test workloads as name => zone (connect with: gcloud compute ssh <name> --zone <zone> --tunnel-through-iap)."
+  value       = { for w in google_compute_instance.workload : w.name => w.zone }
 }
 
 output "workload_private_ips" {
   description = "Test workload private IPs."
-  value       = var.deploy_test_workloads ? aws_instance.workload[*].private_ip : []
+  value       = [for w in google_compute_instance.workload : w.network_interface[0].network_ip]
 }
 
 # Consumed by scripts/configure.py so the post-deploy step needs no arguments.
@@ -95,59 +100,65 @@ output "configure_inputs" {
   description = "Everything scripts/configure.py needs, as one JSON blob."
   sensitive   = true
   value = {
+    project_id     = var.project_id
     region         = var.region
     admin_username = var.admin_username
     admin_password = local.effective_admin_password
     ha_group_id    = var.ha_group_id
-    floating_eip = {
-      allocation_id = aws_eip.floating.id
-      public_ip     = aws_eip.floating.public_ip
+    floating_ip    = google_compute_address.floating.address
+    trust_lb_ip    = local.trust_lb_ip
+    backend_services = {
+      untrust = google_compute_region_backend_service.untrust.name
+      trust   = google_compute_region_backend_service.trust.name
     }
-    route_table_ids = local.failover_route_table_ids
     inbound = {
       enabled   = local.inbound_dnat_enabled
       target_ip = local.inbound_target_ip
       service   = var.inbound_service
-      # Either node's primary untrust IP: the floating EIP lands on whichever
-      # node is active, and the rules are synced to both.
-      match_ips = local.fw_ips["untrust"]
-      # Matching trust IPs, used to source-NAT inbound requests so they reach
-      # the workload from inside the VPC (its SG only admits the VPC CIDR).
-      snat_ips = local.fw_ips["trust"]
     }
     firewalls = {
       for k, fw in local.firewalls : fw.name => {
-        mgmt_public_ip       = aws_eip.mgmt[k].public_ip
+        mgmt_public_ip       = google_compute_address.mgmt_public[k].address
         mgmt_private_ip      = local.fw_ips["mgmt"][fw.index]
         peer_mgmt_private_ip = local.fw_ips["mgmt"][1 - fw.index]
-        instance_id          = aws_instance.fw[k].id
-        trust_eni_id         = aws_network_interface.fw["${k}-trust"].id
-        untrust_eni_id       = aws_network_interface.fw["${k}-untrust"].id
-        untrust_cidr         = local.subnet_cidrs["untrust"][fw.index]
-        trust_cidr           = local.subnet_cidrs["trust"][fw.index]
+        instance_name        = google_compute_instance.fw[k].name
+        zone                 = fw.zone
+        untrust_cidr         = local.subnet_cidrs["untrust"]
+        trust_cidr           = local.subnet_cidrs["trust"]
         device_priority      = fw.device_priority
-        availability_zone    = fw.az
       }
     }
-    workload_ips = var.deploy_test_workloads ? aws_instance.workload[*].private_ip : []
+    workloads = [
+      for w in google_compute_instance.workload : {
+        name = w.name
+        zone = w.zone
+        ip   = w.network_interface[0].network_ip
+      }
+    ]
     # Branch firewall and the IPsec tunnel to it; null when deploy_branch = false.
     branch = var.deploy_branch ? {
-      name                 = local.branch_name
-      mgmt_public_ip       = aws_eip.branch["mgmt"].public_ip
-      instance_id          = aws_instance.branch_fw[0].id
-      availability_zone    = local.branch_az
-      workload_instance_id = local.branch_workload_enabled == 1 ? aws_instance.branch_workload[0].id : ""
-      workload_ip          = local.branch_workload_enabled == 1 ? aws_instance.branch_workload[0].private_ip : ""
+      name           = local.branch_name
+      mgmt_public_ip = google_compute_address.branch_public["mgmt"].address
+      zone           = local.branch_zone
+      workload = local.branch_workload_enabled == 1 ? {
+        name = google_compute_instance.branch_workload[0].name
+        zone = google_compute_instance.branch_workload[0].zone
+        ip   = google_compute_instance.branch_workload[0].network_interface[0].network_ip
+      } : null
     } : null
     vpn = var.deploy_branch ? {
       psk              = local.effective_ipsec_psk
-      hub_public_ip    = aws_eip.floating.public_ip
-      branch_public_ip = aws_eip.branch["untrust"].public_ip
+      hub_public_ip    = google_compute_address.floating.address
+      branch_public_ip = google_compute_address.branch_public["untrust"].address
       hub_cidr         = var.vpc_cidr
       branch_cidr      = var.branch_vpc_cidr
-      tunnel_cidr      = var.tunnel_cidr
-      hub_tunnel_ip    = local.hub_tunnel_ip
-      branch_tunnel_ip = local.branch_tunnel_ip
+      # Where each firewall's own IKE packets come from: the pair sends from
+      # the floating IP itself (loopback.1); the branch from its private
+      # untrust address, which Google Cloud NATs to its public IP.
+      branch_untrust_cidr = local.branch_subnet_cidrs["untrust"]
+      tunnel_cidr         = var.tunnel_cidr
+      hub_tunnel_ip       = local.hub_tunnel_ip
+      branch_tunnel_ip    = local.branch_tunnel_ip
     } : null
   }
 }
@@ -158,22 +169,22 @@ output "configure_inputs" {
 
 output "branch_firewall_management_url" {
   description = "Branch firewall web UI / XML API."
-  value       = var.deploy_branch ? "https://${aws_eip.branch["mgmt"].public_ip}" : null
+  value       = var.deploy_branch ? "https://${google_compute_address.branch_public["mgmt"].address}" : null
 }
 
 output "branch_tunnel_public_ip" {
-  description = "Branch firewall's IPsec endpoint (its untrust EIP). The pair's end is floating_service_ip."
-  value       = var.deploy_branch ? aws_eip.branch["untrust"].public_ip : null
+  description = "Branch firewall's IPsec endpoint (its untrust public IP). The pair's end is floating_service_ip."
+  value       = var.deploy_branch ? google_compute_address.branch_public["untrust"].address : null
 }
 
-output "branch_workload_instance_id" {
-  description = "Branch test workload (aws ssm start-session --target <id>)."
-  value       = local.branch_workload_enabled == 1 ? aws_instance.branch_workload[0].id : null
+output "branch_workload_instance" {
+  description = "Branch test workload (gcloud compute ssh <name> --zone <zone> --tunnel-through-iap)."
+  value       = local.branch_workload_enabled == 1 ? { name = google_compute_instance.branch_workload[0].name, zone = google_compute_instance.branch_workload[0].zone } : null
 }
 
 output "branch_workload_private_ip" {
   description = "Branch test workload private IP. From a pair workload: curl http://<this>/ip"
-  value       = local.branch_workload_enabled == 1 ? aws_instance.branch_workload[0].private_ip : null
+  value       = local.branch_workload_enabled == 1 ? google_compute_instance.branch_workload[0].network_interface[0].network_ip : null
 }
 
 output "ipsec_psk_file" {

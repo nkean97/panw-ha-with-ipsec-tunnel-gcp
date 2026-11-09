@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# Tear down the VM-Series HA pair and everything Terraform created for it.
+# Tear down the VM-Series HA pair, the branch site and everything Terraform
+# created for them in Google Cloud.
 #
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
@@ -23,8 +24,9 @@ terraform plan -destroy -input=false -var-file=terraform.tfvars -no-color \
 
 if [[ $AUTO -eq 0 ]]; then
   echo
-  yellow "This permanently deletes the firewalls, the VPCs, the bootstrap bucket,"
-  yellow "and releases the Elastic IPs (including the floating service IP)."
+  yellow "This permanently deletes the firewalls, the VPC networks, the load balancers,"
+  yellow "the bootstrap buckets, and releases the reserved public IPs (including the"
+  yellow "floating service IP)."
   read -r -p "Type 'destroy' to confirm: " REPLY
   [[ "$REPLY" == "destroy" ]] || { echo "Aborted."; exit 1; }
 fi
@@ -33,5 +35,5 @@ terraform destroy -input=false -auto-approve -var-file=terraform.tfvars
 
 bold "==> Cleaning up local artefacts"
 rm -rf .rendered tfplan
-yellow "Left in place: ./.secrets (admin password + SSH key). Remove manually when done:"
+yellow "Left in place: ./.secrets (admin password, SSH key, IPsec key). Remove manually when done:"
 yellow "  rm -rf .secrets"

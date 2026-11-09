@@ -2,15 +2,28 @@
 <!--
   PAN-OS bootstrap configuration - ${hostname}
 
-  Interface map (AWS ENI device index -> PAN-OS interface):
-    eth0 -> management   : HA1 control link + admin/API access
-    eth1 -> ethernet1/1  : HA2 state-sync link (static IP, type "ha")
-    eth2 -> ethernet1/2  : untrust / internet side (DHCP from AWS)
-    eth3 -> ethernet1/3  : trust / inside   (DHCP from AWS)
+  Interface map (Google Cloud NIC -> PAN-OS interface, management swap on):
+    nic0 -> ethernet1/1  : untrust / internet side (DHCP), external NLB backend
+    nic1 -> management   : HA1 control link + admin/API access
+    nic2 -> ethernet1/2  : trust / inside (DHCP), internal NLB backend
+    nic3 -> ethernet1/3  : HA2 state-sync link (static IP, type "ha")
 
-  Dataplane interfaces use the AWS DHCP server so the PAN-OS address always
-  matches whatever the ENI was assigned. create-default-route is "no" on both
-  because the virtual router carries explicit static routes instead.
+  Loopbacks carry the two load balancers' addresses (passthrough NLBs do not
+  translate the destination):
+    loopback.1 = floating IP ${floating_ip}  (zone untrust, virtual router "default")
+    loopback.2 = internal NLB ${trust_lb_ip}  (zone trust, virtual router "trust")
+  Each answers the health check on TCP ${hc_port} through the "lb-health"
+  interface management profile. A passive node's dataplane does not answer,
+  so only the active node is a healthy backend.
+
+  Two virtual routers, because both load balancers' health checks come from
+  35.191.0.0/16: replies to the internal NLB's probes must leave on trust and
+  replies to the external NLB's probes on untrust. Each loopback sits in the
+  virtual router whose routes send its replies the right way.
+
+  Dataplane interfaces use the Google Cloud DHCP server so the PAN-OS address
+  always matches the NIC's. create-default-route is "no" on both because the
+  virtual routers carry explicit static routes instead.
 -->
 <config version="${config_version}" urldb="paloaltonetworks">
   <mgt-config>
@@ -25,8 +38,8 @@
       </entry>
 %{ if admin_username != "admin" ~}
       <!--
-        Keep the AMI's key-only "admin" account. The <users> block replaces the
-        default user list, so without this entry a phash PAN-OS cannot use
+        Keep the image's key-only "admin" account. The <users> block replaces
+        the default user list, so without this entry a phash PAN-OS cannot use
         leaves no working login at all. <public-key> is the base64 of the
         OpenSSH public key line for the deployment key pair.
       -->
@@ -58,14 +71,15 @@
           </type>
           <dns-setting>
             <servers>
-              <!-- AmazonProvidedDNS at the VPC base +2, reachable via link-local -->
-              <primary>169.254.169.253</primary>
-              <secondary>1.1.1.1</secondary>
+              <!-- Google Cloud metadata server DNS -->
+              <primary>169.254.169.254</primary>
+              <secondary>8.8.8.8</secondary>
             </servers>
           </dns-setting>
           <ntp-servers>
             <primary-ntp-server>
-              <ntp-server-address>169.254.169.123</ntp-server-address>
+              <!-- Google Cloud metadata server NTP -->
+              <ntp-server-address>169.254.169.254</ntp-server-address>
             </primary-ntp-server>
             <secondary-ntp-server>
               <ntp-server-address>time.google.com</ntp-server-address>
@@ -87,13 +101,12 @@
         </system>
 
         <!--
-          High Availability - Active/Passive across two AZs.
+          High Availability - Active/Passive across two zones.
 
           HA1 (control) rides the management interface and peers with the other
-          node's management IP. HA2 (state sync) uses the dedicated ethernet1/1
-          interface with transport "udp" (port 29281): the two HA2 interfaces
-          sit in different AZ subnets, so the link is ROUTED, and UDP traverses
-          VPC security groups cleanly where IP protocol 99 is awkward.
+          node's management IP. HA2 (state sync) uses the dedicated ethernet1/3
+          interface with transport "udp" (port 29281), which VPC firewall
+          rules handle cleanly where IP protocol 99 is awkward.
 
           device-priority: lower value wins the election.
             fw-a = 50 (active), fw-b = 100 (passive)
@@ -105,7 +118,7 @@
               <port>management</port>
             </ha1>
             <ha2>
-              <port>ethernet1/1</port>
+              <port>ethernet1/3</port>
               <ip-address>${ha2_ip}</ip-address>
               <netmask>${ha2_netmask}</netmask>
               <gateway>${ha2_gateway}</gateway>
@@ -122,11 +135,11 @@
             </mode>
             <election-option>
               <device-priority>${device_priority}</device-priority>
-              <!-- No preemption. With it on, fw-a reclaimed active ~60 s after
-                   returning while fw-b's AWS plugin was still repointing routes
-                   and the EIP, and the two nodes traded them back and forth.
-                   Failback is a deliberate step instead (run the failover test
-                   again, or suspend the active node). -->
+              <!-- No preemption. A returning node that grabs the active role
+                   back while the load balancers are still settling on its
+                   peer makes traffic flap between the two. Failback is a
+                   deliberate step instead (run the failover test again, or
+                   suspend the active node). -->
               <preemptive>no</preemptive>
               <timers>
                 <recommended/>
@@ -139,11 +152,9 @@
                 <enabled>yes</enabled>
               </ha2-keep-alive>
             </state-synchronization>
-            <!-- Config sync off. The nodes sit in different AZs, so their
-                 virtual-router next hops (each subnet's .1) differ; sync copies
-                 the active node's routes onto the peer, which then cannot
-                 forward after a failover. Session sync (HA2) stays on. Make
-                 policy changes on both nodes. -->
+            <!-- Config sync off: configure.py manages each node's network
+                 config (tunnel, routes) on its own, and copies policy with
+                 its sync-config option. Session sync (HA2) stays on. -->
             <configuration-synchronization>
               <enabled>no</enabled>
             </configuration-synchronization>
@@ -154,11 +165,17 @@
       <network>
         <interface>
           <ethernet>
-            <!-- eth1: dedicated HA2 state-sync link -->
+            <!-- nic0: untrust -->
             <entry name="ethernet1/1">
-              <ha/>
+              <layer3>
+                <dhcp-client>
+                  <enable>yes</enable>
+                  <create-default-route>no</create-default-route>
+                </dhcp-client>
+                <interface-management-profile>mgmt-ping</interface-management-profile>
+              </layer3>
             </entry>
-            <!-- eth2: untrust -->
+            <!-- nic2: trust -->
             <entry name="ethernet1/2">
               <layer3>
                 <dhcp-client>
@@ -168,17 +185,29 @@
                 <interface-management-profile>mgmt-ping</interface-management-profile>
               </layer3>
             </entry>
-            <!-- eth3: trust -->
+            <!-- nic3: dedicated HA2 state-sync link -->
             <entry name="ethernet1/3">
-              <layer3>
-                <dhcp-client>
-                  <enable>yes</enable>
-                  <create-default-route>no</create-default-route>
-                </dhcp-client>
-                <interface-management-profile>mgmt-ping</interface-management-profile>
-              </layer3>
+              <ha/>
             </entry>
           </ethernet>
+          <loopback>
+            <units>
+              <entry name="loopback.1">
+                <ip>
+                  <entry name="${floating_ip}/32"/>
+                </ip>
+                <interface-management-profile>lb-health</interface-management-profile>
+                <comment>Floating IP: external NLB front end, IKE local address, egress SNAT</comment>
+              </entry>
+              <entry name="loopback.2">
+                <ip>
+                  <entry name="${trust_lb_ip}/32"/>
+                </ip>
+                <interface-management-profile>lb-health</interface-management-profile>
+                <comment>Internal NLB front end (health checks only)</comment>
+              </entry>
+            </units>
+          </loopback>
         </interface>
 
         <profiles>
@@ -188,37 +217,90 @@
             <entry name="mgmt-ping">
               <ping>yes</ping>
             </entry>
+            <!-- Load-balancer health checks: HTTPS (TCP ${hc_port}) from the
+                 Google Cloud health-check ranges only. -->
+            <entry name="lb-health">
+              <https>yes</https>
+              <permitted-ip>
+%{ for cidr in hc_ranges_all ~}
+                <entry name="${cidr}"/>
+%{ endfor ~}
+              </permitted-ip>
+            </entry>
           </interface-management-profile>
         </profiles>
 
         <virtual-router>
+          <!-- Internet side: untrust, the floating IP, and (configure.py) the
+               IPsec tunnel to the branch. -->
           <entry name="default">
             <interface>
-              <member>ethernet1/2</member>
-              <member>ethernet1/3</member>
+              <member>ethernet1/1</member>
+              <member>loopback.1</member>
             </interface>
             <routing-table>
               <ip>
                 <static-route>
-                  <!-- Internet via the untrust subnet's AWS router -->
+                  <!-- Internet via the untrust subnet's gateway -->
                   <entry name="default">
                     <destination>0.0.0.0/0</destination>
-                    <interface>ethernet1/2</interface>
+                    <interface>ethernet1/1</interface>
                     <nexthop>
                       <ip-address>${untrust_gateway}</ip-address>
                     </nexthop>
                     <metric>10</metric>
                   </entry>
-                  <!-- Everything inside the VPC (workloads, return traffic,
-                       east-west) via the trust subnet's AWS router -->
+                  <!-- The security site (workloads, return traffic) lives
+                       behind the trust virtual router -->
+                  <entry name="to-trust-vr">
+                    <destination>${vpc_cidr}</destination>
+                    <nexthop>
+                      <next-vr>trust</next-vr>
+                    </nexthop>
+                    <metric>10</metric>
+                  </entry>
+                </static-route>
+              </ip>
+            </routing-table>
+          </entry>
+          <!-- Inside: trust and the internal NLB address. -->
+          <entry name="trust">
+            <interface>
+              <member>ethernet1/2</member>
+              <member>loopback.2</member>
+            </interface>
+            <routing-table>
+              <ip>
+                <static-route>
+                  <!-- Internet and the branch via the default virtual router -->
+                  <entry name="default">
+                    <destination>0.0.0.0/0</destination>
+                    <nexthop>
+                      <next-vr>default</next-vr>
+                    </nexthop>
+                    <metric>10</metric>
+                  </entry>
+                  <!-- Everything inside the security site (workload spokes,
+                       east-west) via the trust subnet's gateway -->
                   <entry name="vpc-inside">
                     <destination>${vpc_cidr}</destination>
-                    <interface>ethernet1/3</interface>
+                    <interface>ethernet1/2</interface>
                     <nexthop>
                       <ip-address>${trust_gateway}</ip-address>
                     </nexthop>
                     <metric>10</metric>
                   </entry>
+%{ for i, cidr in hc_ranges_internal ~}
+                  <!-- Replies to the internal NLB's health checks leave on trust -->
+                  <entry name="health-check-${i + 1}">
+                    <destination>${cidr}</destination>
+                    <interface>ethernet1/2</interface>
+                    <nexthop>
+                      <ip-address>${trust_gateway}</ip-address>
+                    </nexthop>
+                    <metric>10</metric>
+                  </entry>
+%{ endfor ~}
                 </static-route>
               </ip>
             </routing-table>
@@ -231,8 +313,10 @@
           <import>
             <network>
               <interface>
+                <member>ethernet1/1</member>
                 <member>ethernet1/2</member>
-                <member>ethernet1/3</member>
+                <member>loopback.1</member>
+                <member>loopback.2</member>
               </interface>
             </network>
           </import>
@@ -241,18 +325,30 @@
             <entry name="untrust">
               <network>
                 <layer3>
-                  <member>ethernet1/2</member>
+                  <member>ethernet1/1</member>
+                  <member>loopback.1</member>
                 </layer3>
               </network>
             </entry>
             <entry name="trust">
               <network>
                 <layer3>
-                  <member>ethernet1/3</member>
+                  <member>ethernet1/2</member>
+                  <member>loopback.2</member>
                 </layer3>
               </network>
             </entry>
           </zone>
+
+          <service>
+            <entry name="tcp-${hc_port}">
+              <protocol>
+                <tcp>
+                  <port>${hc_port}</port>
+                </tcp>
+              </protocol>
+            </entry>
+          </service>
 
           <!-- Inbound publishing (DNAT from the floating IP to a workload) is
                not here: its target IP only exists after the workloads are
@@ -262,26 +358,26 @@
                Every rule carries a uuid. The bootstrap loader accepts rules
                without one, but commit validation fails with "no UUID found for
                rule". uuidv5 keeps them stable across plans and identical on
-               both peers, which HA config sync expects. -->
+               both peers. -->
           <rulebase>
             <nat>
               <rules>
                 <!-- Outbound egress: source-NAT workload traffic to the
-                     untrust interface address, which the IGW then maps to the
-                     untrust EIP. -->
+                     floating IP, so the replies come back through the external
+                     NLB to whichever node is active. -->
                 <entry name="outbound-snat" uuid="${uuidv5("url", "urn:panw-ha:nat:outbound-snat")}">
-                  <description>Egress inspection: SNAT trust -> untrust</description>
+                  <description>Egress inspection: SNAT trust -> untrust to the floating IP</description>
                   <from><member>trust</member></from>
                   <to><member>untrust</member></to>
                   <source><member>any</member></source>
                   <destination><member>any</member></destination>
                   <service>any</service>
-                  <to-interface>ethernet1/2</to-interface>
+                  <to-interface>ethernet1/1</to-interface>
                   <source-translation>
                     <dynamic-ip-and-port>
-                      <interface-address>
-                        <interface>ethernet1/2</interface>
-                      </interface-address>
+                      <translated-address>
+                        <member>${floating_ip}</member>
+                      </translated-address>
                     </dynamic-ip-and-port>
                   </source-translation>
                 </entry>
@@ -290,7 +386,27 @@
 
             <security>
               <rules>
-                <!-- 1. Outbound egress inspection -->
+                <!-- 1. Load-balancer health checks to the loopbacks. Without
+                     this, deny-all would mark both nodes unhealthy. -->
+                <entry name="allow-health-checks" uuid="${uuidv5("url", "urn:panw-ha:security:allow-health-checks")}">
+                  <description>Google Cloud NLB health checks to the floating and internal NLB IPs</description>
+                  <from><member>untrust</member><member>trust</member></from>
+                  <to><member>untrust</member><member>trust</member></to>
+                  <source>
+%{ for cidr in hc_ranges_all ~}
+                    <member>${cidr}</member>
+%{ endfor ~}
+                  </source>
+                  <destination><member>${floating_ip}</member><member>${trust_lb_ip}</member></destination>
+                  <source-user><member>any</member></source-user>
+                  <application><member>any</member></application>
+                  <service><member>tcp-${hc_port}</member></service>
+                  <category><member>any</member></category>
+                  <action>allow</action>
+                  <log-end>no</log-end>
+                </entry>
+
+                <!-- 2. Outbound egress inspection -->
                 <entry name="allow-outbound" uuid="${uuidv5("url", "urn:panw-ha:security:allow-outbound")}">
                   <description>Workload egress to the internet</description>
                   <from><member>trust</member></from>
@@ -306,10 +422,10 @@
                   <log-end>yes</log-end>
                 </entry>
 
-                <!-- 2. East-west between workload subnets. Both legs arrive and
-                     leave on ethernet1/3, so this is intrazone trust -> trust. -->
+                <!-- 3. East-west between the workload spokes. Both legs arrive
+                     and leave on ethernet1/2, so this is intrazone trust -> trust. -->
                 <entry name="allow-east-west" uuid="${uuidv5("url", "urn:panw-ha:security:allow-east-west")}">
-                  <description>Inspected VPC east-west traffic</description>
+                  <description>Inspected east-west traffic between the workload spokes</description>
                   <from><member>trust</member></from>
                   <to><member>trust</member></to>
                   <source><member>any</member></source>

@@ -1,55 +1,70 @@
 ###############################################################################
-# Locals, AMI lookup, and derived addressing
+# Locals, image lookup, and derived addressing
 #
-# Topology (Multi-AZ Active/Passive, API-driven failover):
+# Topology (multi-zone Active/Passive, load-balancer driven failover):
 #
-#   AZ-A (fw-a, priority 50, active)      AZ-B (fw-b, priority 100, passive)
-#     eth0 mgmt     10.x.0.10   <----------- HA1 (mgmt, TCP 28769/28260) ----->  10.x.10.10
-#     eth1 e1/1 HA2 10.x.1.10   <----------- HA2 (UDP 29281, routed) -------->  10.x.11.10
-#     eth2 e1/2 untrust 10.x.2.10  (floating EIP while active)                  10.x.12.10
-#     eth3 e1/3 trust   10.x.3.10  <- workload route-table next hop ->          10.x.13.10
+#   zone A (fw-a, priority 50, active)          zone B (fw-b, priority 100, passive)
+#     nic0 e1/1 untrust 10.x.2.10  <-- external passthrough NLB (floating IP) -->  10.x.2.11
+#     nic1 mgmt         10.x.0.10  <----- HA1 (mgmt, TCP 28769/28260) ------->  10.x.0.11
+#     nic2 e1/2 trust   10.x.3.10  <-- internal passthrough NLB (next hop) --->  10.x.3.11
+#     nic3 e1/3 HA2     10.x.1.10  <----- HA2 (UDP 29281) ------------------->  10.x.1.11
 #
-# On failover the VM-Series AWS plugin (failover mode secondary-ip) on the new
-# active node calls ec2:ReplaceRoute to repoint the workload route tables at its
-# own trust ENI, and ec2:AssociateAddress to pull the floating EIP from the
-# peer's primary untrust IP onto its own. Secondary IPs are subnet-bound and
-# cannot cross AZs, so nothing here uses them.
+# Google Cloud puts every NIC of a VM in a DIFFERENT VPC network, so the pair
+# uses four: untrust, mgmt, trust and ha2. Subnets are regional, so both
+# firewalls share one subnet per role even though they run in two zones.
+#
+# Failover needs no API calls. Both firewalls are backends of two load
+# balancers whose health checks probe the firewall itself. Only the active
+# node's dataplane answers, so the floating public IP (external NLB) and the
+# workloads' default route (internal NLB as next hop) both follow it.
+#
+# The external passthrough NLB only delivers to nic0, so the VM-Series
+# management-interface swap is on: nic0 = ethernet1/1 (untrust), nic1 = mgmt.
 ###############################################################################
 
-data "aws_caller_identity" "current" {}
+data "google_project" "this" {}
 
 locals {
-  azs = var.availability_zones
+  zones = var.zones
 
-  # AWS Marketplace product codes for the VM-Series AMIs.
-  product_codes = {
-    byol    = "6njl1pau431dv1qxipg63mvah"
-    bundle1 = "e9yfvyj3uag5uo5j2hjikv74n"
-    bundle2 = "hd44w1chf26uv4p52cdynb2o"
-  }
-  product_code = local.product_codes[var.license_type]
-
-  ami_id = var.ami_id != "" ? var.ami_id : data.aws_ami.vmseries[0].id
+  # VM-Series image published by Palo Alto Networks (or an explicit override).
+  image = var.image != "" ? var.image : data.google_compute_image.vmseries[0].self_link
 
   # ---- Subnet CIDRs -------------------------------------------------------
   # cidrsubnet(10.100.0.0/16, 8, N) => 10.100.N.0/24
   subnet_cidrs = {
-    for role, offsets in var.subnet_offsets :
-    role => [for o in offsets : cidrsubnet(var.vpc_cidr, 8, o)]
+    for role, offset in var.subnet_offsets : role => cidrsubnet(var.vpc_cidr, 8, offset)
   }
+  workload_cidrs = [for o in var.workload_offsets : cidrsubnet(var.vpc_cidr, 8, o)]
 
-  # AWS reserves .1 of every subnet as the implicit router.
-  subnet_gateways = {
-    for role, cidrs in local.subnet_cidrs :
-    role => [for c in cidrs : cidrhost(c, 1)]
-  }
+  # Google Cloud reserves .1 of every subnet as the default gateway.
+  subnet_gateways = { for role, cidr in local.subnet_cidrs : role => cidrhost(cidr, 1) }
 
-  # ---- Firewall ENI addressing -------------------------------------------
-  # Index 0 => fw-a (AZ-A), index 1 => fw-b (AZ-B).
+  # ---- Firewall NIC addressing -------------------------------------------
+  # Index 0 => fw-a, index 1 => fw-b. Same subnet, consecutive host numbers.
   fw_ips = {
-    for role in ["mgmt", "ha2", "untrust", "trust"] :
-    role => [for c in local.subnet_cidrs[role] : cidrhost(c, var.host_index)]
+    for role, cidr in local.subnet_cidrs :
+    role => [cidrhost(cidr, var.host_index), cidrhost(cidr, var.host_index + 1)]
   }
+
+  # Internal NLB front end in the trust subnet: the next hop of every
+  # workload, and an address both firewalls carry on loopback.2 so they can
+  # answer its health check.
+  trust_lb_ip = cidrhost(local.subnet_cidrs["trust"], var.trust_lb_host_index)
+
+  # Source ranges of Google Cloud load-balancer health checks.
+  # Internal passthrough NLB: 35.191.0.0/16, 130.211.0.0/22.
+  # External passthrough NLB: 35.191.0.0/16, 209.85.152.0/22, 209.85.204.0/22.
+  hc_ranges_internal = ["35.191.0.0/16", "130.211.0.0/22"]
+  hc_ranges_external = ["35.191.0.0/16", "209.85.152.0/22", "209.85.204.0/22"]
+  hc_ranges_all      = distinct(concat(local.hc_ranges_internal, local.hc_ranges_external))
+
+  # Health checks open TCP 443 to the load balancer address on the firewall
+  # (loopback.1 / loopback.2, interface management profile "lb-health").
+  hc_port = 443
+
+  # IAP TCP forwarding (SSH to the test workloads without public IPs).
+  iap_range = "35.235.240.0/20"
 
   # ---- Per-firewall definition -------------------------------------------
   firewalls = {
@@ -57,54 +72,43 @@ locals {
       index           = 0
       name            = "${var.name_prefix}-fw-a"
       hostname        = "${var.name_prefix}-fw-a"
-      az              = local.azs[0]
+      zone            = local.zones[0]
       device_priority = 50 # lower wins the election -> active
     }
     "b" = {
       index           = 1
       name            = "${var.name_prefix}-fw-b"
       hostname        = "${var.name_prefix}-fw-b"
-      az              = local.azs[1]
+      zone            = local.zones[1]
       device_priority = 100
     }
   }
 
-  ha2_netmask = cidrnetmask(local.subnet_cidrs["ha2"][0])
+  ha2_netmask = cidrnetmask(local.subnet_cidrs["ha2"])
 
   # Inbound DNAT target: an explicit IP, else the first test workload (whose
   # test web server shows its own IP). configure.py creates the rules.
   inbound_target_ip = (
     var.inbound_target_ip != "" ? var.inbound_target_ip :
-    var.deploy_test_workloads ? aws_instance.workload[0].private_ip : ""
+    var.deploy_test_workloads ? google_compute_instance.workload[0].network_interface[0].network_ip : ""
   )
   inbound_dnat_enabled = var.enable_inbound_dnat && local.inbound_target_ip != ""
 
   effective_admin_password = var.admin_password != "" ? var.admin_password : random_password.admin.result
+
+  # "admin:<openssh key>" for the instance ssh-keys metadata; PAN-OS installs
+  # it for the built-in admin account.
+  ssh_keys_metadata = "admin:${trimspace(tls_private_key.fw.public_key_openssh)}"
 }
 
 ###############################################################################
-# VM-Series AMI
+# VM-Series image (fails the plan early if the release does not exist)
 ###############################################################################
 
-data "aws_ami" "vmseries" {
-  count       = var.ami_id == "" ? 1 : 0
-  most_recent = true
-  owners      = ["aws-marketplace"]
-
-  filter {
-    name   = "product-code"
-    values = [local.product_code]
-  }
-
-  filter {
-    name   = "name"
-    values = [var.panos_version_filter]
-  }
-
-  filter {
-    name   = "virtualization-type"
-    values = ["hvm"]
-  }
+data "google_compute_image" "vmseries" {
+  count   = var.image == "" ? 1 : 0
+  project = "paloaltonetworksgcp-public"
+  name    = "vmseries-flex-${var.license_type}-${replace(var.panos_version, ".", "")}"
 }
 
 ###############################################################################
@@ -142,17 +146,12 @@ resource "local_sensitive_file" "admin_password" {
 }
 
 ###############################################################################
-# SSH keypair (PAN-OS admin SSH + workload break-glass)
+# SSH keypair (PAN-OS admin SSH)
 ###############################################################################
 
 resource "tls_private_key" "fw" {
   algorithm = "RSA"
   rsa_bits  = 4096
-}
-
-resource "aws_key_pair" "fw" {
-  key_name   = "${var.name_prefix}-key"
-  public_key = tls_private_key.fw.public_key_openssh
 }
 
 resource "local_sensitive_file" "ssh_key" {

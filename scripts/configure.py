@@ -2,30 +2,29 @@
 """Post-deploy configuration and verification for the VM-Series HA pair.
 
 Terraform builds the infrastructure and bootstraps PAN-OS (interfaces, zones,
-virtual router, NAT/security policy, HA1/HA2). Two things cannot be expressed
-in bootstrap.xml and are done here, over the PAN-OS XML API:
+virtual routers, NAT/security policy, HA1/HA2). Failover itself needs nothing
+from this script: both firewalls are backends of an external and an internal
+passthrough load balancer whose health checks only the active node answers.
+What bootstrap.xml cannot do is done here, over the PAN-OS XML API:
 
-  1. The VM-Series AWS plugin failover mode. It is an operational command,
-     not config, so bootstrap.xml cannot carry it, and the AMI defaults to
-     interface-move. In secondary-ip mode the newly active node repoints the
-     workload routes at its own trust ENI and pulls the floating EIP; it finds
-     them itself, so there are no route tables to configure.
-  2. Verification: licensing state, HA1/HA2 link state, peer sync, and that
-     the workload route tables actually point at the active node's trust ENI.
-
-With the branch site deployed (deploy_branch = true) it also:
-
-  3. Installs the newest Applications and Threats, Antivirus and WildFire
-     content on the branch firewall and schedules recurring updates.
-  4. Configures the IPsec tunnel on all three firewalls (each node of the
-     pair gets its own copy: HA config sync is off) and verifies it, end to
-     end, with an HTTP request from the branch workload to a pair workload.
+  1. Content updates: the newest Applications and Threats, Antivirus and
+     WildFire packages on every firewall, plus recurring update schedules.
+  2. Inbound publishing: the DNAT and security rules that publish the test
+     web server on the floating IP (the target only exists after the
+     workloads are built), copied to the passive node.
+  3. With the branch site deployed (deploy_branch = true), the IPsec tunnel on
+     all three firewalls (each node of the pair gets its own copy: HA config
+     sync is off).
+  4. Verification: licensing, HA state, next hops, that the load balancers
+     see exactly the active node as healthy, the published web site, and the
+     tunnel end to end (an HTTP request from the branch workload to a pair
+     workload, run over IAP SSH).
 
 Input comes from `terraform output -json configure_inputs`.
 
   python3 scripts/configure.py                 # configure, then verify
   python3 scripts/configure.py --verify-only   # read-only health check
-  python3 scripts/configure.py --failover-test # suspend active node, watch routes
+  python3 scripts/configure.py --failover-test # suspend active node, watch the LBs
   python3 scripts/configure.py --sync-config   # copy policy config active -> passive
 """
 
@@ -304,25 +303,64 @@ def fetch_license(fw):
 
 
 # ---------------------------------------------------------------------------
-# AWS plugin failover mode
+# Google Cloud: load-balancer health and IAP SSH
 # ---------------------------------------------------------------------------
 
-FAILOVER_MODE = "secondary-ip"
+
+def gcloud(*args, timeout=120):
+    """Run gcloud and return parsed JSON. Raises GcloudError on failure."""
+    cmd = ["gcloud", *args, "--format=json", "--quiet"]
+    try:
+        out = subprocess.run(cmd, capture_output=True, timeout=timeout, check=True).stdout
+    except FileNotFoundError:
+        raise GcloudError("gcloud not found on PATH")
+    except subprocess.TimeoutExpired:
+        raise GcloudError("gcloud %s timed out" % " ".join(args[:3]))
+    except subprocess.CalledProcessError as exc:
+        raise GcloudError(exc.stderr.decode().strip()[:200])
+    return json.loads(out or b"null")
 
 
-def set_failover_mode(fw, mode=FAILOVER_MODE):
-    """Set the AWS plugin failover mode. Applies to the peer too; no commit.
+class GcloudError(Exception):
+    pass
 
-    Never interface-move here: it cannot work across AZs (an ENI cannot attach
-    to an instance in another AZ) and on DPDK builds it asks for a reboot of
-    both nodes to switch packet IO to mmap.
-    """
-    root = fw.op(
-        "<request><plugins><vm_series><aws><ha><failover-mode>%s</failover-mode>"
-        "</ha></aws></vm_series></plugins></request>" % mode
-    )
-    msg = (root.findtext(".//msg") or "").strip()
-    ok("%s: %s" % (fw.name, msg.split(". ")[0] or "failover mode set to %s" % mode))
+
+def lb_health(inputs):
+    """{backend service role: {instance name: HEALTHY|UNHEALTHY|...}}."""
+    result = {}
+    for role, service in inputs["backend_services"].items():
+        data = gcloud("compute", "backend-services", "get-health", service,
+                      "--region", inputs["region"], "--project", inputs["project_id"])
+        result[role] = {
+            h["instance"].rsplit("/", 1)[-1]: h.get("healthState", "UNKNOWN")
+            for backend in data or []
+            for h in backend.get("status", {}).get("healthStatus", [])
+        }
+    return result
+
+
+def healthy_instances(health):
+    """Instances healthy on BOTH load balancers."""
+    sets = [{n for n, s in states.items() if s == "HEALTHY"} for states in health.values()]
+    return set.intersection(*sets) if sets else set()
+
+
+def _iap_ssh(inputs, vm, command, timeout=120):
+    """Run a shell command on a workload over IAP SSH; its stdout, or None if it never ran."""
+    cmd = ["gcloud", "compute", "ssh", vm["name"], "--zone", vm["zone"],
+           "--project", inputs["project_id"], "--tunnel-through-iap", "--quiet",
+           "--command", command, "--",
+           "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+           "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=20"]
+    try:
+        out = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        warn("IAP SSH to %s did not finish within %ds" % (vm["name"], timeout))
+        return None
+    if out.returncode == 255:  # ssh itself failed, the command never ran
+        warn("IAP SSH to %s failed: %s" % (vm["name"], out.stderr.decode().strip()[-200:]))
+        return None
+    return out.stdout.decode().strip()
 
 
 # ---------------------------------------------------------------------------
@@ -331,8 +369,9 @@ def set_failover_mode(fw, mode=FAILOVER_MODE):
 
 DEVICE = "/config/devices/entry[@name='localhost.localdomain']"
 
-# Copied active -> passive. Everything per-node stays put: network (virtual
-# router next hops differ per AZ), deviceconfig (HA, hostname, mgmt), mgt-config.
+# Copied active -> passive. Everything per-node stays put: network (each
+# node's own tunnel and route config), deviceconfig (HA, hostname, mgmt),
+# mgt-config.
 SYNC_XPATHS = (
     "/config/shared",
     DEVICE + "/vsys",
@@ -432,58 +471,47 @@ def _members(values):
 
 
 
-def ensure_inbound(fw, inbound):
+def ensure_inbound(fw, inbound, floating_ip):
     """Create/refresh the inbound DNAT + security rule. Returns True if changed.
 
-    The security rule matches the PRE-NAT destination (the untrust IPs the
-    floating EIP maps to) and the POST-NAT zone (trust), which is how PAN-OS
-    evaluates policy for destination NAT.
+    The external passthrough NLB does not translate, so requests reach the
+    firewall still addressed to the floating IP (loopback.1, zone untrust).
+    The security rule matches the PRE-NAT destination (the floating IP) and
+    the POST-NAT zone (trust), which is how PAN-OS evaluates policy for
+    destination NAT.
     """
-    match = _members(inbound["match_ips"])
-    # One DNAT rule per node's untrust IP: PAN-OS rejects a rule translating
-    # several original addresses to one ("Mismatch of destination address
-    # translation range"). Each rule also source-NATs to the SAME node's trust
-    # IP, so the request reaches the workload from inside the VPC (the workload
-    # SG admits only the VPC CIDR) and the reply returns to that node.
-    nats = [
-        (
-            "<entry name='inbound-dnat-%d'>"
-            "<description>Floating IP on %s -> %s (configure.py)</description>"
-            "<from><member>untrust</member></from><to><member>untrust</member></to>"
-            "<source><member>any</member></source>"
-            "<destination><member>%s</member></destination>"
-            "<service>%s</service>"
-            "<source-translation><dynamic-ip-and-port><translated-address>"
-            "<member>%s</member></translated-address></dynamic-ip-and-port>"
-            "</source-translation>"
-            "<destination-translation><translated-address>%s</translated-address>"
-            "</destination-translation></entry>"
-            % (i, ip, inbound["target_ip"],
-               ip, inbound["service"], snat, inbound["target_ip"])
-        )
-        for i, (ip, snat) in enumerate(zip(inbound["match_ips"], inbound["snat_ips"]), 1)
-    ]
+    # Also source-NAT to this node's trust interface address, so the reply
+    # returns to the same node (and the workload sees a source inside the
+    # security site). The rule is identical on both nodes: the address comes
+    # from each node's own ethernet1/2.
+    nat = (
+        "<entry name='inbound-dnat'>"
+        "<description>Floating IP %s -> %s (configure.py)</description>"
+        "<from><member>untrust</member></from><to><member>untrust</member></to>"
+        "<source><member>any</member></source>"
+        "<destination><member>%s</member></destination>"
+        "<service>%s</service>"
+        "<source-translation><dynamic-ip-and-port><interface-address>"
+        "<interface>ethernet1/2</interface></interface-address></dynamic-ip-and-port>"
+        "</source-translation>"
+        "<destination-translation><translated-address>%s</translated-address>"
+        "</destination-translation></entry>"
+        % (floating_ip, inbound["target_ip"], floating_ip, inbound["service"], inbound["target_ip"])
+    )
     sec = (
         "<entry name='allow-inbound'>"
         "<description>Internet -> %s via the floating IP (configure.py)</description>"
         "<from><member>untrust</member></from><to><member>trust</member></to>"
-        "<source><member>any</member></source><destination>%s</destination>"
+        "<source><member>any</member></source><destination><member>%s</member></destination>"
         "<source-user><member>any</member></source-user>"
         "<application><member>any</member></application>"
         "<service><member>%s</member></service>"
         "<category><member>any</member></category>"
         "<action>allow</action><log-end>yes</log-end></entry>"
-        % (inbound["target_ip"], match,
-           inbound["service"])
+        % (inbound["target_ip"], floating_ip, inbound["service"])
     )
     changed = False
-    # Drop the single-rule form an earlier version created (it never commits).
-    try:
-        fw._request({"type": "config", "action": "delete", "key": fw.key,
-                     "xpath": "%s/nat/rules/entry[@name='inbound-dnat']" % RULEBASE})
-    except PanOSError:
-        pass
-    for kind, element in [("nat", n) for n in nats] + [("security", sec)]:
+    for kind, element in [("nat", nat), ("security", sec)]:
         name = ET.fromstring(element).get("name")
         xpath = "%s/%s/rules/entry[@name='%s']" % (RULEBASE, kind, name)
         current = _running_subtree(fw, xpath)
@@ -509,7 +537,7 @@ def ensure_inbound(fw, inbound):
     return changed
 
 
-def publish_inbound(firewalls, inbound):
+def publish_inbound(firewalls, inbound, floating_ip):
     step("Inbound publishing (floating IP -> %s)" % (inbound.get("target_ip") or "none"))
     if not inbound.get("enabled"):
         info("Disabled (enable_inbound_dnat = false or no target IP).")
@@ -518,7 +546,7 @@ def publish_inbound(firewalls, inbound):
     if not active:
         fail("No active node; skipping.")
         return False
-    if ensure_inbound(active, inbound) or _pending_changes(active):
+    if ensure_inbound(active, inbound, floating_ip) or _pending_changes(active):
         try:
             active.commit()
             ok("%s: commit complete" % active.name)
@@ -613,33 +641,44 @@ TUNNEL_NAMES = {"hub": ("branch-gw", "to-branch"), "branch": ("hub-gw", "to-hub"
 def _tunnel_config(side, vpn):
     """(parent xpath, element) pairs for one end of the tunnel, in apply order.
 
-    Route-based IKEv2. Both ends sit behind AWS 1:1 NAT, so NAT-T is on and
-    each end identifies itself by its PUBLIC address (the default IKE ID would
-    be its private one). On the pair the local address is just the untrust
-    interface: it is DHCP, its IP differs per node, and whichever node is
-    active owns the floating EIP that the branch peers with.
+    Route-based IKEv2 with NAT-T on.
+
+    The pair's end is the floating IP itself. The external passthrough NLB
+    does not translate, so both nodes carry the floating IP on loopback.1 and
+    use it as the IKE local address and IKE ID; only the active node's
+    dataplane is up, and the NLB delivers to it alone.
+
+    The branch sits behind Google Cloud's 1:1 NAT (its untrust external IP):
+    it sends from its private untrust address and identifies itself by its
+    PUBLIC address (the default IKE ID would be the private one, which the
+    pair would not accept).
     """
     hub = side == "hub"
     gw, tunnel = TUNNEL_NAMES[side]
     local_pub, peer_pub = ((vpn["hub_public_ip"], vpn["branch_public_ip"]) if hub
                            else (vpn["branch_public_ip"], vpn["hub_public_ip"]))
-    untrust_if = "ethernet1/2" if hub else "ethernet1/1"
+    if hub:
+        local_address = ("<local-address><interface>loopback.1</interface>"
+                         "<ip>%s/32</ip></local-address>" % local_pub)
+        # Where this firewall's own IKE packets come from.
+        local_src = local_pub
+    else:
+        local_address = "<local-address><interface>ethernet1/1</interface></local-address>"
+        local_src = vpn["branch_untrust_cidr"]
     remote_cidr = vpn["branch_cidr"] if hub else vpn["hub_cidr"]
-    local_cidr = vpn["hub_cidr"] if hub else vpn["branch_cidr"]
     tunnel_ip = "%s/%s" % (vpn["hub_tunnel_ip"] if hub else vpn["branch_tunnel_ip"],
                            vpn["tunnel_cidr"].split("/")[1])
     # BOTH ends monitor the tunnel by pinging the other end's tunnel IP.
     #
-    # The pair's end is what makes a failover recover. The new active node
-    # inherits the old one's IPsec SAs over HA2 -- including its PRIVATE local
-    # address, which in another AZ is not its own, so AWS drops everything it
-    # sends -- but not its IKE SA. Its own monitor then fails, and with no IKE
-    # SA to rekey inside it starts a fresh one from its own address, which
-    # replaces the branch's stale one. With only the branch monitoring, the
-    # branch kept retrying inside its stale IKE SA and the tunnel stayed down
-    # until dead-peer detection expired it: about 10 minutes, measured twice,
-    # whether the branch's monitor action was wait-recover or fail-over.
-    # (A passive node's monitor is idle: its dataplane is down.)
+    # On failover the new active node inherits the old one's IPsec SAs over
+    # HA2. Their local address is the floating IP, which the new node also
+    # owns, so they normally keep working. Its IKE SA is not inherited,
+    # though. If the inherited SAs do not carry traffic, the pair's monitor
+    # fails, and with no IKE SA to rekey inside it negotiates a fresh one,
+    # which replaces the branch's stale one. With only the branch monitoring,
+    # a branch can keep retrying inside a stale IKE SA until dead-peer
+    # detection expires it (about 10 minutes). (A passive node's monitor is
+    # idle: its dataplane is down.)
     peer_tunnel_ip = vpn["branch_tunnel_ip"] if hub else vpn["hub_tunnel_ip"]
     monitor = (
         "<tunnel-monitor><enable>yes</enable><destination-ip>%s</destination-ip>"
@@ -679,11 +718,11 @@ def _tunnel_config(side, vpn):
          "<protocol><ikev2><ike-crypto-profile>%s</ike-crypto-profile>"
          "<dpd><enable>yes</enable></dpd></ikev2><version>ikev2</version></protocol>"
          "<protocol-common><nat-traversal><enable>yes</enable></nat-traversal></protocol-common>"
-         "<local-address><interface>%s</interface></local-address>"
+         "%s"
          "<peer-address><ip>%s</ip></peer-address>"
          "<local-id><type>ipaddr</type><id>%s</id></local-id>"
          "<peer-id><type>ipaddr</type><id>%s</id></peer-id></entry>"
-         % (gw, vpn["psk"], IKE_PROFILE, untrust_if, peer_pub, local_pub, peer_pub)),
+         % (gw, vpn["psk"], IKE_PROFILE, local_address, peer_pub, local_pub, peer_pub)),
         (DEVICE + "/network/tunnel/ipsec",
          "<entry name='%s'><auto-key><ike-gateway><entry name='%s'/></ike-gateway>"
          "<ipsec-crypto-profile>%s</ipsec-crypto-profile></auto-key>"
@@ -700,7 +739,7 @@ def _tunnel_config(side, vpn):
         # pair already allows (allow-east-west).
         (RULEBASE + "/security/rules",
          "<entry name='allow-site-to-site'>"
-         "<description>Security VPC &lt;-&gt; branch over IPsec (configure.py)</description>"
+         "<description>Security site &lt;-&gt; branch over IPsec (configure.py)</description>"
          "<from>%s</from><to>%s</to><source>%s</source><destination>%s</destination>"
          "<source-user><member>any</member></source-user>"
          "<application><member>any</member></application>"
@@ -721,9 +760,10 @@ def _tunnel_config(side, vpn):
          % (vpn["tunnel_cidr"], vpn["tunnel_cidr"])),
         # IKE and ESP to and from the firewall itself are untrust -> untrust,
         # which deny-all would otherwise catch -- in BOTH directions: the
-        # firewall's own initiating packets are policy-checked too, and in AWS
-        # they leave from its PRIVATE untrust address (the IGW maps it to the
-        # EIP), while the peer's arrive from its public one.
+        # firewall's own initiating packets are policy-checked too. The pair's
+        # leave from the floating IP; the branch's leave from its PRIVATE
+        # untrust address (Google Cloud NATs it to the public IP), while the
+        # peer's arrive from its public one.
         (RULEBASE + "/security/rules",
          "<entry name='allow-ike'>"
          "<description>IKE / IPsec with the tunnel peer (configure.py)</description>"
@@ -734,7 +774,7 @@ def _tunnel_config(side, vpn):
          "<service><member>application-default</member></service>"
          "<category><member>any</member></category>"
          "<action>allow</action><log-end>yes</log-end></entry>"
-         % (_members([peer_pub, local_cidr]), _members([peer_pub, local_cidr]),
+         % (_members([peer_pub, local_src]), _members([peer_pub, local_src]),
             _members(["ike", "ipsec-esp", "ipsec-esp-udp"]))),
     ]
 
@@ -928,7 +968,7 @@ def verify_web(inputs):
     if not inputs.get("inbound", {}).get("enabled"):
         return True
     step("Published web server")
-    fip = inputs["floating_eip"]["public_ip"]
+    fip = inputs["floating_ip"]
     # A few tries: one slow first connection (e.g. through a corporate proxy)
     # should not read as an outage.
     for attempt in range(1, 4):
@@ -961,8 +1001,8 @@ def verify_ha(firewalls):
         local = st.get("local_state")
         peer = st.get("peer_state")
         sync = st.get("running_sync")
-        # Config sync is disabled by design (per-AZ next hops), so running
-        # config always reports "not synchronized"; that is not a fault.
+        # Config sync is disabled by design (configure.py manages each node),
+        # so running config always reports "not synchronized"; not a fault.
         line = "%s: local=%s peer=%s running-sync=%s" % (fw.name, local, peer, sync)
         if local in ("active", "passive") and peer in ("active", "passive"):
             ok(line)
@@ -981,22 +1021,24 @@ def verify_ha(firewalls):
 
 
 def verify_next_hops(firewalls, inputs):
-    """Each node's static routes must use a next hop on its OWN subnets.
+    """Each node's static routes must use a next hop on its own subnets.
 
-    With the nodes in different AZs, a next hop copied from the peer (e.g. by
-    HA config sync) is unreachable, and that node black-holes all traffic the
-    moment it goes active. Checked against the CONFIGURED routes and the
-    subnets Terraform assigned, because a passive node's dataplane is down:
-    its live route table is empty and its DHCP interfaces have no address.
+    A next hop outside the interface's subnet is unreachable (Google Cloud
+    answers ARP only for the subnet gateway), and that node black-holes all
+    traffic the moment it goes active. Checked against the CONFIGURED routes
+    in every virtual router and the subnets Terraform assigned, because a
+    passive node's dataplane is down: its live route table is empty and its
+    DHCP interfaces have no address. Routes to another virtual router or to
+    the tunnel have no next-hop IP and are skipped.
     """
     step("Firewall next hops")
-    xpath = DEVICE + "/network/virtual-router/entry[@name='default']/routing-table/ip/static-route"
+    xpath = DEVICE + "/network/virtual-router"
     good = True
     for fw in firewalls:
         meta = inputs["firewalls"][fw.name]
         own = {
-            "ethernet1/2": ipaddress.ip_network(meta["untrust_cidr"]),
-            "ethernet1/3": ipaddress.ip_network(meta["trust_cidr"]),
+            "ethernet1/1": ipaddress.ip_network(meta["untrust_cidr"]),
+            "ethernet1/2": ipaddress.ip_network(meta["trust_cidr"]),
         }
         try:
             node = _running_subtree(fw, xpath)
@@ -1004,7 +1046,7 @@ def verify_next_hops(firewalls, inputs):
             fail("%s: %s" % (fw.name, exc))
             good = False
             continue
-        routes = node.findall("entry") if node is not None else []
+        routes = node.findall("./entry/routing-table/ip/static-route/entry") if node is not None else []
         if not routes:
             warn("%s: no static routes configured" % fw.name)
         for e in routes:
@@ -1024,82 +1066,39 @@ def verify_next_hops(firewalls, inputs):
     return good
 
 
-def verify_routes(inputs, states):
-    step("VPC route tables")
-    region = inputs["region"]
-    rtbs = inputs["route_table_ids"]
-
+def verify_lb_health(inputs, states):
+    """Both load balancers must see exactly the active node as healthy."""
+    step("Load balancer health (floating IP and workload next hop)")
     active = next(
         (n for n, s in states.items() if s.get("local_state") == "active"), None
     )
-    expected_eni = inputs["firewalls"][active]["trust_eni_id"] if active else None
-
+    expected = inputs["firewalls"][active]["instance_name"] if active else None
     try:
-        out = subprocess.check_output(
-            [
-                "aws", "ec2", "describe-route-tables",
-                "--region", region,
-                "--route-table-ids", *rtbs,
-                "--output", "json",
-            ],
-            stderr=subprocess.PIPE,
-        )
-    except subprocess.CalledProcessError as exc:
-        fail("describe-route-tables failed: %s" % exc.stderr.decode()[:200])
+        health = lb_health(inputs)
+    except GcloudError as exc:
+        fail("could not read backend health: %s" % exc)
         return False
 
     good = True
-    for rt in json.loads(out)["RouteTables"]:
-        for route in rt["Routes"]:
-            eni = route.get("NetworkInterfaceId")
-            if not eni:
-                continue
-            dest = route.get("DestinationCidrBlock")
-            label = "%s %s -> %s" % (rt["RouteTableId"], dest, eni)
-            if expected_eni and eni == expected_eni:
-                ok("%s (active node %s)" % (label, active))
-            elif expected_eni:
-                fail("%s (expected active node %s's ENI %s)" % (label, active, expected_eni))
-                good = False
-            else:
-                info(label)
+    for role, service in inputs["backend_services"].items():
+        per_fw = health.get(role, {})
+        label = "%s (%s)" % (service, {"untrust": "floating IP %s" % inputs["floating_ip"],
+                                       "trust": "next hop %s" % inputs["trust_lb_ip"]}[role])
+        summary = ", ".join("%s=%s" % (n, s) for n, s in sorted(per_fw.items())) or "no backends"
+        healthy = [n for n, s in per_fw.items() if s == "HEALTHY"]
+        if expected and healthy == [expected]:
+            ok("%s: %s" % (label, summary))
+        elif not expected:
+            info("%s: %s" % (label, summary))
+        else:
+            fail("%s: %s (expected only the active node %s healthy)" % (label, summary, expected))
+            good = False
     return good
 
 
 def _ipsec_sa_up(fw, tunnel):
     root = fw.op("<show><vpn><ipsec-sa><tunnel>%s</tunnel></ipsec-sa></vpn></show>" % tunnel)
     return any(tunnel in "".join(e.itertext()) for e in root.iter("entry"))
-
-
-def _ssm_run(region, instance_id, command, timeout=90):
-    """Run a shell command on an instance through SSM; its stdout, or None if it never ran."""
-    try:
-        cid = subprocess.check_output(
-            ["aws", "ssm", "send-command", "--region", region, "--instance-ids", instance_id,
-             "--document-name", "AWS-RunShellScript",
-             "--parameters", json.dumps({"commands": [command]}),
-             "--query", "Command.CommandId", "--output", "text"],
-            stderr=subprocess.PIPE,
-        ).decode().strip()
-    except subprocess.CalledProcessError as exc:
-        warn("ssm send-command to %s failed: %s" % (instance_id, exc.stderr.decode().strip()[:160]))
-        return None
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        time.sleep(3)
-        try:
-            out = json.loads(subprocess.check_output(
-                ["aws", "ssm", "get-command-invocation", "--region", region,
-                 "--command-id", cid, "--instance-id", instance_id, "--output", "json"],
-                stderr=subprocess.PIPE,
-            ))
-        except subprocess.CalledProcessError:
-            continue  # InvocationDoesNotExist for the first moments
-        if out["Status"] in ("Pending", "InProgress", "Delayed"):
-            continue
-        return (out.get("StandardOutputContent") or "").strip()
-    warn("SSM command on %s did not finish within %ds" % (instance_id, timeout))
-    return None
 
 
 def verify_tunnel(pair, branch, inputs, timeout=120):
@@ -1133,21 +1132,21 @@ def verify_tunnel(pair, branch, inputs, timeout=120):
                                  % (active.name, hub_tunnel, "is up" if hub_up else "not found"))
 
     # End to end: the branch workload fetches a pair workload's test page.
-    src = inputs["branch"].get("workload_instance_id")
-    targets = inputs.get("workload_ips") or []
+    src = inputs["branch"].get("workload")
+    targets = [w["ip"] for w in inputs.get("workloads") or []]
     if not src or not targets:
         info("No test workloads; skipping the end-to-end check.")
         return True
-    # Retried: straight after an HA failover the SAs read "up" but are the
-    # ones copied from the old active node, and traffic only flows once the
-    # new node's tunnel monitor has failed and renegotiated (~35 s measured).
+    # Retried: straight after an HA failover the inherited SAs may not carry
+    # traffic until a tunnel monitor has failed and renegotiated.
     started = time.time()
     deadline = started + timeout
     while True:
-        got = _ssm_run(inputs["region"], src, "curl -s -m 5 http://%s/ip" % targets[0])
+        got = _iap_ssh(inputs, src, "curl -s -m 5 http://%s/ip" % targets[0])
         if got is None:
-            # Usually the branch workload's SSM agent has not registered yet.
-            warn("Could not run the end-to-end check through SSM; re-run --verify-only shortly.")
+            # Usually the workload is still booting, or this account lacks
+            # IAP / OS Login access to it.
+            warn("Could not run the end-to-end check over IAP SSH; re-run --verify-only shortly.")
             return True
         if got == targets[0] or time.time() >= deadline:
             break
@@ -1162,24 +1161,6 @@ def verify_tunnel(pair, branch, inputs, timeout=120):
     fail("Branch workload -> http://%s/ over the tunnel: %s"
          % (targets[0], "got %r" % got if got else "no answer"))
     return False
-
-
-def verify_aws_permissions(inputs):
-    step("Firewall IAM permissions (dry-run)")
-    region = inputs["region"]
-    rtb = inputs["route_table_ids"][0]
-    info("Role is attached to both instances; verifying the route table exists.")
-    try:
-        subprocess.check_output(
-            ["aws", "ec2", "describe-route-tables", "--region", region,
-             "--route-table-ids", rtb, "--output", "json"],
-            stderr=subprocess.PIPE,
-        )
-        ok("Failover route tables reachable: %s" % ", ".join(inputs["route_table_ids"]))
-        return True
-    except subprocess.CalledProcessError as exc:
-        fail("Route table %s not readable: %s" % (rtb, exc.stderr.decode()[:160]))
-        return False
 
 
 # ---------------------------------------------------------------------------
@@ -1198,13 +1179,13 @@ def failover_test(firewalls, inputs, settle=180):
         return False
 
     active = next(fw for fw in firewalls if fw.name == active_name)
-    before = inputs["firewalls"][active_name]["trust_eni_id"]
+    before = inputs["firewalls"][active_name]["instance_name"]
     web = inputs.get("inbound", {}).get("enabled")
-    fip = inputs["floating_eip"]["public_ip"]
+    fip = inputs["floating_ip"]
     if web:
         got = probe_web(fip)
         (ok if got else warn)("Before: http://%s/ -> %s" % (fip, got or "no answer"))
-    info("Active node is %s (trust ENI %s). Suspending it..." % (active_name, before))
+    info("Active node is %s. Suspending it..." % active_name)
     suspended_at = time.time()
 
     active.op(
@@ -1213,49 +1194,37 @@ def failover_test(firewalls, inputs, settle=180):
     )
     ok("Suspend issued on %s" % active_name)
 
-    # Whatever happens while watching (expired AWS credentials, Ctrl-C), the
-    # suspended node must be put back, or the pair is left with no standby.
+    # Whatever happens while watching (expired gcloud credentials, Ctrl-C),
+    # the suspended node must be put back, or the pair is left with no standby.
     moved = False
     try:
         deadline = time.time() + settle
-        region = inputs["region"]
-        rtbs = inputs["route_table_ids"]
         while time.time() < deadline:
-            time.sleep(10)
-            elapsed = int(settle - (deadline - time.time()))
+            time.sleep(3)
+            elapsed = int(time.time() - suspended_at)
             try:
-                out = subprocess.check_output(
-                    ["aws", "ec2", "describe-route-tables", "--region", region,
-                     "--route-table-ids", *rtbs, "--output", "json"],
-                    stderr=subprocess.PIPE,
-                )
-            except subprocess.CalledProcessError as exc:
+                healthy = healthy_instances(lb_health(inputs))
+            except GcloudError as exc:
                 print()
-                warn("describe-route-tables failed at ~%ds (%s); retrying"
-                     % (elapsed, exc.stderr.decode().strip()[:120]))
+                warn("backend health read failed at ~%ds (%s); retrying" % (elapsed, exc))
                 continue
-            enis = {
-                r.get("NetworkInterfaceId")
-                for rt in json.loads(out)["RouteTables"]
-                for r in rt["Routes"]
-                if r.get("NetworkInterfaceId")
-            }
-            if enis and before not in enis:
-                ok("Routes moved off %s after ~%ds -> now %s" % (before, elapsed, ", ".join(enis)))
+            if healthy and before not in healthy:
+                ok("Both load balancers moved off %s after ~%ds -> now %s"
+                   % (before, elapsed, ", ".join(sorted(healthy))))
                 moved = True
                 break
-            print("  %s waiting for route move... %ds" % (_c("...", Colors.DIM), elapsed),
-                  end="\r", flush=True)
+            print("  %s waiting for the load balancers to switch... %ds"
+                  % (_c("...", Colors.DIM), elapsed), end="\r", flush=True)
         else:
             print()
             fail(
-                "Routes still point at %s after %ds. The AWS plugin did not move "
-                "them - check Device > VM-Series > AWS (failover mode secondary-ip "
-                "on both nodes)." % (before, settle)
+                "The load balancers still do not have the peer as their only healthy "
+                "backend after %ds. Check the health checks (TCP %s to loopback.1 / "
+                "loopback.2, rule allow-health-checks) on the peer." % (settle, 443)
             )
         if web and moved:
-            # Inbound path through the new active node: floating EIP + DNAT +
-            # return traffic via the moved routes.
+            # Inbound path through the new active node: external NLB + DNAT +
+            # return traffic via the internal NLB.
             while time.time() < deadline:
                 got = probe_web(fip)
                 if got:
@@ -1289,7 +1258,7 @@ def main():
     ap.add_argument("--verify-only", action="store_true",
                     help="Read-only health check; change nothing.")
     ap.add_argument("--failover-test", action="store_true",
-                    help="Suspend the active node and confirm routes move.")
+                    help="Suspend the active node and confirm the load balancers follow.")
     ap.add_argument("--sync-config", action="store_true",
                     help="Copy committed policy config (shared + vsys) from the "
                          "active node to the passive one, then commit it there.")
@@ -1333,13 +1302,6 @@ def main():
 
     published = content_ok = tunnel_ok = True
     if not args.verify_only:
-        step("VM-Series AWS plugin failover mode")
-        # The command syncs to the peer, so it is issued once.
-        try:
-            set_failover_mode(firewalls[0])
-        except PanOSError as exc:
-            fail("could not set failover mode: %s" % exc)
-
         # Every firewall, each on its own: content and schedules are not
         # synced between the nodes of the pair (HA config sync is off).
         for fw in firewalls + ([branch] if branch else []):
@@ -1349,15 +1311,14 @@ def main():
 
         # A failure here should not skip the health checks below.
         try:
-            published = publish_inbound(firewalls, inputs.get("inbound", {}))
+            published = publish_inbound(firewalls, inputs.get("inbound", {}), inputs["floating_ip"])
         except PanOSError as exc:
             fail("inbound publishing: %s" % exc)
             published = False
 
-    verify_aws_permissions(inputs)
     ha_ok, states = verify_ha(firewalls)
     ha_ok = verify_next_hops(firewalls, inputs) and ha_ok
-    verify_routes(inputs, states)
+    lb_ok = verify_lb_health(inputs, states)
     verify_web(inputs)
     if branch:
         try:
@@ -1379,7 +1340,7 @@ def main():
                 except PanOSError:
                     pass
             if branch:
-                # The tunnel follows the floating EIP to the new active node.
+                # The tunnel follows the floating IP to the new active node.
                 try:
                     tunnel_ok = verify_tunnel(firewalls, branch, inputs, timeout=180) and tunnel_ok
                 except PanOSError as exc:
@@ -1389,18 +1350,20 @@ def main():
     step("Summary")
     for name, meta in sorted(inputs["firewalls"].items()):
         st = states.get(name, {})
-        info("%-16s %-9s https://%s  (AZ %s)"
+        info("%-16s %-9s https://%s  (zone %s)"
              % (name, st.get("local_state", "unknown"),
-                meta["mgmt_public_ip"], meta["availability_zone"]))
+                meta["mgmt_public_ip"], meta["zone"]))
     if branch:
-        info("%-16s %-9s https://%s  (AZ %s)"
-             % (branch.name, "branch", branch.host, branch_meta["availability_zone"]))
-    info("floating service IP : %s" % inputs["floating_eip"]["public_ip"])
-    info("failover route tables: %s" % ", ".join(inputs["route_table_ids"]))
+        info("%-16s %-9s https://%s  (zone %s)"
+             % (branch.name, "branch", branch.host, branch_meta["zone"]))
+    info("floating service IP : %s (external NLB %s)"
+         % (inputs["floating_ip"], inputs["backend_services"]["untrust"]))
+    info("workload next hop   : %s (internal NLB %s)"
+         % (inputs["trust_lb_ip"], inputs["backend_services"]["trust"]))
     if vpn:
         info("IPsec tunnel        : %s (branch) <-> %s, %s <-> %s"
              % (vpn["branch_public_ip"], vpn["hub_public_ip"], vpn["branch_cidr"], vpn["hub_cidr"]))
-    return 0 if ha_ok and published and content_ok and tunnel_ok else 1
+    return 0 if ha_ok and lb_ok and published and content_ok and tunnel_ok else 1
 
 
 if __name__ == "__main__":

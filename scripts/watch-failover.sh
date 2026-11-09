@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 #
-# Watch the workload route tables and print a timestamped line every time the
-# firewall next-hop changes.
+# Watch the two load balancers' backend health and print a timestamped line
+# every time it changes.
 #
 # Run this in a SECOND terminal window while you suspend the active firewall.
-# You will see, live, the exact moment AWS re-points the routes at the other
-# node -- which is the thing a failover test is actually proving.
+# You will see, live, the moment the load balancers stop sending traffic to
+# one firewall and start sending it to the other -- which is the thing a
+# failover test is actually proving:
+#
+#   untrust  external NLB, the floating IP (inbound, egress, IPsec)
+#   trust    internal NLB, the workloads' default route
 #
 #   ./scripts/watch-failover.sh
 #
@@ -20,45 +24,40 @@ dim()   { printf '\033[2m%s\033[0m\n' "$*"; }
 die()   { printf '\033[31merror: %s\033[0m\n' "$*" >&2; exit 1; }
 
 command -v terraform >/dev/null || die "terraform not found on PATH"
-command -v aws       >/dev/null || die "aws CLI not found on PATH"
+command -v gcloud    >/dev/null || die "gcloud not found on PATH"
 command -v python3   >/dev/null || die "python3 not found on PATH"
 
 # terraform exits 0 with empty output when the state has no outputs yet, so
 # every read below is checked for emptiness rather than for exit status.
 NO_STATE="no Terraform outputs found in $(pwd) -- run ./deploy.sh first, or wait for it to finish applying"
 
+PROJECT=$(terraform output -raw project_id 2>/dev/null || true)
+[ -n "$PROJECT" ] || die "$NO_STATE"
 REGION=$(terraform output -raw region 2>/dev/null || true)
 [ -n "$REGION" ] || die "$NO_STATE"
 
-RTBS=$(terraform output -json failover_route_table_ids 2>/dev/null \
-       | python3 -c 'import json,sys; print(" ".join(json.load(sys.stdin)))' 2>/dev/null || true)
-[ -n "$RTBS" ] || die "$NO_STATE"
-
-# "eni-abc name" per line, so we can label the next hop with the firewall it
-# belongs to. bash 3.2 on macOS has no associative arrays, hence the lookup fn.
-ENI_MAP=$(terraform output -json trust_eni_ids 2>/dev/null \
-          | python3 -c 'import json,sys; [print(v,k) for k,v in json.load(sys.stdin).items()]' 2>/dev/null || true)
-[ -n "$ENI_MAP" ] || die "$NO_STATE"
-
-name_for() {
-  local want="$1" line
-  while IFS= read -r line; do
-    if [ "${line%% *}" = "$want" ]; then printf '%s' "${line#* }"; return; fi
-  done <<< "$ENI_MAP"
-  printf '%s' "not-a-firewall-eni"
-}
+# "role service" per line. bash 3.2 on macOS has no associative arrays.
+SERVICES=$(terraform output -json backend_services 2>/dev/null \
+           | python3 -c 'import json,sys; [print(k, v) for k, v in sorted(json.load(sys.stdin).items())]' 2>/dev/null || true)
+[ -n "$SERVICES" ] || die "$NO_STATE"
 
 snapshot() {
-  aws ec2 describe-route-tables --region "$REGION" --route-table-ids $RTBS \
-    --query 'RouteTables[].Routes[?NetworkInterfaceId!=`null`].[DestinationCidrBlock,NetworkInterfaceId]' \
-    --output text 2>/dev/null | sort | tr '\t' ' '
+  local role service
+  while read -r role service; do
+    gcloud compute backend-services get-health "$service" --region "$REGION" \
+      --project "$PROJECT" --format=json 2>/dev/null \
+      | python3 -c '
+import json, sys
+role = sys.argv[1]
+for b in json.load(sys.stdin) or []:
+    for h in b.get("status", {}).get("healthStatus", []):
+        print("%-8s %-24s %s" % (role, h["instance"].rsplit("/", 1)[-1], h.get("healthState", "UNKNOWN")))
+' "$role"
+  done <<< "$SERVICES" | sort
 }
 
-bold "Watching failover route tables in $REGION"
-dim  "  route tables:"
-for r in $RTBS; do dim "    $r"; done
-dim  "  trust ENIs (the possible next hops):"
-while IFS= read -r line; do dim "    ${line#* }  ${line%% *}"; done <<< "$ENI_MAP"
+bold "Watching load-balancer backend health in $PROJECT / $REGION"
+while read -r role service; do dim "  $role: $service"; done <<< "$SERVICES"
 echo
 dim "Polling every 2s. Ctrl-C to stop. Nothing is modified."
 echo
@@ -70,7 +69,7 @@ while true; do
   CUR=$(snapshot || true)
 
   if [ -z "$CUR" ]; then
-    printf '\033[33m[%s] no firewall routes returned (transient API error?)\033[0m\n' "$(date '+%H:%M:%S')"
+    printf '\033[33m[%s] no backend health returned (transient API error?)\033[0m\n' "$(date '+%H:%M:%S')"
     sleep 2
     continue
   fi
@@ -79,13 +78,13 @@ while true; do
     NOW=$(date +%s)
     TS=$(date '+%H:%M:%S')
     if [ -z "$PREV" ]; then
-      bold "[$TS] baseline -- routes currently point at:"
+      bold "[$TS] baseline -- backend health:"
     else
-      green "[$TS] *** ROUTES MOVED *** ($((NOW - PREV_AT))s since the last change)"
+      green "[$TS] *** HEALTH CHANGED *** ($((NOW - PREV_AT))s since the last change)"
     fi
     while IFS= read -r r; do
       [ -z "$r" ] && continue
-      printf '           %-18s -> %s  (%s)\n' "${r%% *}" "${r##* }" "$(name_for "${r##* }")"
+      printf '           %s\n' "$r"
     done <<< "$CUR"
     echo
     PREV="$CUR"

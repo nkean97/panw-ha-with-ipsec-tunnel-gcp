@@ -2,31 +2,42 @@
 # General
 ###############################################################################
 
-variable "region" {
-  description = "AWS region to deploy into."
+variable "project_id" {
+  description = "Google Cloud project to deploy into."
   type        = string
-  default     = "us-east-2"
+  default     = "YOUR-PROJECT-ID"
 }
 
-variable "availability_zones" {
-  description = "Exactly two AZs. FW-A lands in [0], FW-B in [1]."
+variable "region" {
+  description = "Google Cloud region to deploy into."
+  type        = string
+  default     = "us-central1"
+}
+
+variable "zones" {
+  description = "Exactly two zones in var.region. FW-A lands in [0], FW-B in [1]."
   type        = list(string)
-  default     = ["us-east-2a", "us-east-2b"]
+  default     = ["us-central1-a", "us-central1-b"]
 
   validation {
-    condition     = length(var.availability_zones) == 2
-    error_message = "Active/Passive HA requires exactly two availability zones."
+    condition     = length(var.zones) == 2 && var.zones[0] != var.zones[1]
+    error_message = "Active/Passive HA requires exactly two different zones."
   }
 }
 
 variable "name_prefix" {
-  description = "Prefix applied to every resource name."
+  description = "Prefix applied to every resource name. Lower case letters, digits and hyphens."
   type        = string
   default     = "panw-ha"
+
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9-]{1,14}$", var.name_prefix))
+    error_message = "name_prefix must start with a letter, use only a-z, 0-9 and '-', and be at most 15 characters (service account IDs are limited to 30)."
+  }
 }
 
-variable "tags" {
-  description = "Additional tags applied to all resources."
+variable "labels" {
+  description = "Additional labels applied to all resources."
   type        = map(string)
   default     = {}
 }
@@ -36,32 +47,50 @@ variable "tags" {
 ###############################################################################
 
 variable "vpc_cidr" {
-  description = "CIDR for the security VPC."
+  description = <<-EOT
+    Address space of the security site. Every hub subnet (mgmt, ha2, untrust,
+    trust and the two workload spokes) is carved out of it, and it is the
+    range the branch routes into the IPsec tunnel.
+  EOT
   type        = string
   default     = "10.100.0.0/16"
 }
 
 # Subnet layout is derived from vpc_cidr via cidrsubnet() in vpc.tf, so these
-# are offsets (the 3rd octet) rather than hardcoded CIDRs.
+# are offsets (the 3rd octet) rather than hardcoded CIDRs. Google Cloud
+# subnets are regional, so each role has ONE subnet shared by both firewalls.
 variable "subnet_offsets" {
-  description = <<-EOT
-    /24 offsets within vpc_cidr for each subnet role, per AZ.
-    Index 0 = AZ-A (FW-A), index 1 = AZ-B (FW-B).
-  EOT
-  type        = map(list(number))
+  description = "/24 offsets within vpc_cidr for the firewall subnets (one regional subnet per role)."
+  type        = map(number)
   default = {
-    mgmt     = [0, 10]
-    ha2      = [1, 11]
-    untrust  = [2, 12]
-    trust    = [3, 13]
-    workload = [20, 21]
+    mgmt    = 0
+    ha2     = 1
+    untrust = 2
+    trust   = 3
+  }
+}
+
+variable "workload_offsets" {
+  description = "/24 offsets within vpc_cidr for the two workload spoke VPCs. Index 0 = spoke A (zones[0]), 1 = spoke B (zones[1])."
+  type        = list(number)
+  default     = [20, 21]
+
+  validation {
+    condition     = length(var.workload_offsets) == 2
+    error_message = "workload_offsets must have exactly two entries."
   }
 }
 
 variable "host_index" {
-  description = "Host octet used for firewall ENI primary IPs (e.g. 10.100.2.10)."
+  description = "Host octet for FW-A's interface IPs (e.g. 10.100.2.10). FW-B uses host_index + 1."
   type        = number
   default     = 10
+}
+
+variable "trust_lb_host_index" {
+  description = "Host octet of the internal load balancer in the trust subnet (the workloads' next hop)."
+  type        = number
+  default     = 100
 }
 
 variable "mgmt_allowed_cidrs" {
@@ -91,7 +120,7 @@ variable "mgmt_allowed_cidrs" {
 variable "admin_workstation_cidrs" {
   description = <<-EOT
     Sources allowed ALL traffic to the firewall management interfaces (one
-    rule per CIDR, each described "Admin Workstation"), not just HTTPS/SSH.
+    VPC firewall rule, described "Admin Workstation"), not just HTTPS/SSH.
     The default halves together cover all of IPv4: on a rotating corporate
     egress (Prisma Access) the address the firewalls see cannot be predicted
     from the deploying machine. Narrow it to /32s for anything long-lived.
@@ -112,21 +141,21 @@ variable "admin_workstation_cidrs" {
 ###############################################################################
 
 variable "license_type" {
-  description = "byol | bundle1 | bundle2. Selects the AWS Marketplace product code."
+  description = "byol | bundle1 | bundle2 | bundle3. Selects the VM-Series image family in paloaltonetworksgcp-public."
   type        = string
   default     = "byol"
 
   validation {
-    condition     = contains(["byol", "bundle1", "bundle2"], var.license_type)
-    error_message = "license_type must be one of: byol, bundle1, bundle2."
+    condition     = contains(["byol", "bundle1", "bundle2", "bundle3"], var.license_type)
+    error_message = "license_type must be one of: byol, bundle1, bundle2, bundle3."
   }
 }
 
 variable "panos_auth_codes" {
   description = <<-EOT
     BYOL authorisation code(s) from the Palo Alto CSP, one per line. Written to
-    /license/authcodes in the bootstrap bucket so each firewall self-licenses on
-    first boot. Used when license_type = "byol"; ignored otherwise.
+    license/authcodes in each bootstrap bucket so each firewall self-licenses
+    on first boot. Used when license_type = "byol"; ignored otherwise.
 
     Set this in terraform.tfvars (git-ignored), never here. Both firewalls
     bootstrap from the same code, which is how a VM-Series HA pair is normally
@@ -137,55 +166,62 @@ variable "panos_auth_codes" {
   sensitive   = true
 }
 
-variable "panos_version_filter" {
-  description = "AMI name filter. 'PA-VM-AWS-11.2.15-*' pins a release (and its hotfixes); 'PA-VM-AWS-11.2*' a major.minor; 'PA-VM-AWS-*' the newest."
+variable "panos_version" {
+  description = "PAN-OS release of the VM-Series image, e.g. 11.2.15 -> image vmseries-flex-<license_type>-11215."
   type        = string
-  default     = "PA-VM-AWS-11.2.15-*"
+  default     = "11.2.15"
 }
 
 variable "panos_config_version" {
   description = <<-EOT
     Schema version stamped into bootstrap.xml (<config version="...">). Must
-    match the PAN-OS major.minor of the AMI, or the device rejects the config
-    on load. Keep in sync with panos_version_filter.
+    match the PAN-OS major.minor of the image, or the device rejects the
+    config on load. Keep in sync with panos_version.
   EOT
   type        = string
   default     = "11.2.0"
 }
 
-variable "ami_id" {
-  description = "Explicit VM-Series AMI ID. Overrides the Marketplace lookup when set."
+variable "image" {
+  description = "Explicit VM-Series image (self link or project/name). Overrides the license_type/panos_version lookup when set."
   type        = string
   default     = ""
 }
 
-variable "instance_type" {
+variable "machine_type" {
   description = <<-EOT
-    EC2 type for the firewalls. Must support >= 4 ENIs and ENA.
+    Compute Engine machine type for the firewalls. Must allow >= 4 NICs
+    (Google Cloud allows one NIC per vCPU, up to 8 at 8+ vCPUs).
 
     Sized for the VM-700 model, which PAN-OS requires to have 16 vCPUs and
-    56 GiB of memory. m5.4xlarge (16 vCPU / 64 GiB / 8 ENIs) is the smallest
-    AWS type that clears both. The VM-Series model itself comes from the
-    capacity auth code, not from anything set here -- but if the instance is
-    smaller than the licensed model, PAN-OS refuses the license and the
-    management plane never finishes coming up.
+    56 GiB of memory. n2-standard-16 (16 vCPU / 64 GiB) clears both. The
+    VM-Series model itself comes from the capacity auth code, not from
+    anything set here -- but if the VM is smaller than the licensed model,
+    PAN-OS refuses the license and the management plane never finishes
+    coming up.
 
     Dropping to a smaller model later means changing BOTH this and the auth
-    code: m5.xlarge (4 vCPU / 16 GiB) suits VM-300, m5.2xlarge VM-500.
+    code: n2-standard-4 (4 vCPU / 16 GiB) suits VM-300, n2-standard-8 VM-500.
   EOT
   type        = string
-  default     = "m5.4xlarge"
+  default     = "n2-standard-16"
 }
 
-variable "root_volume_size" {
-  description = "Root EBS size in GiB. PAN-OS 10.1+ images require at least 60."
+variable "boot_disk_size" {
+  description = "Boot disk size in GB. PAN-OS 10.1+ images require at least 60."
   type        = number
   default     = 60
 
   validation {
-    condition     = var.root_volume_size >= 60
-    error_message = "PAN-OS 10.1+ requires a root volume of at least 60 GiB."
+    condition     = var.boot_disk_size >= 60
+    error_message = "PAN-OS 10.1+ requires a boot disk of at least 60 GB."
   }
+}
+
+variable "boot_disk_type" {
+  description = "Boot disk type for the firewalls."
+  type        = string
+  default     = "pd-ssd"
 }
 
 variable "admin_username" {
@@ -201,7 +237,7 @@ variable "admin_username" {
 
 variable "admin_password" {
   description = <<-EOT
-    Password for admin_username. Leave empty and deploy.sh will generate a
+    Password for admin_username. Leave empty and Terraform will generate a
     strong one and store it in ./.secrets/admin_password (chmod 600).
   EOT
   type        = string
@@ -218,7 +254,7 @@ variable "ha_group_id" {
 variable "timezone" {
   description = "PAN-OS system timezone."
   type        = string
-  default     = "US/Eastern"
+  default     = "US/Central"
 }
 
 ###############################################################################
@@ -250,33 +286,33 @@ variable "inbound_service" {
 }
 
 variable "deploy_test_workloads" {
-  description = "Deploy one SSM-managed test instance per AZ behind the firewall to validate the data path."
+  description = "Deploy one test VM per spoke VPC behind the firewall pair (reached over IAP) to validate the data path."
   type        = bool
   default     = true
 }
 
-variable "workload_instance_type" {
-  description = "Instance type for the test workloads."
+variable "workload_machine_type" {
+  description = "Machine type for the test workloads."
   type        = string
-  default     = "t3.micro"
+  default     = "e2-small"
 }
 
 ###############################################################################
-# Branch site: a third VM-Series in its own VPC, IPsec to the HA pair
+# Branch site: a third VM-Series in its own VPC networks, IPsec to the HA pair
 ###############################################################################
 
 variable "deploy_branch" {
   description = <<-EOT
-    Build a branch VPC with a standalone VM-Series and an IPsec tunnel from it
-    to the HA pair's floating EIP. scripts/configure.py configures the tunnel
-    and installs the latest content updates on the branch firewall.
+    Build a branch site with a standalone VM-Series and an IPsec tunnel from
+    it to the HA pair's floating IP. scripts/configure.py configures the
+    tunnel and installs the latest content updates on the branch firewall.
   EOT
   type        = bool
   default     = true
 }
 
 variable "branch_vpc_cidr" {
-  description = "CIDR for the branch VPC. Must not overlap vpc_cidr: it is routed over the tunnel."
+  description = "Address space of the branch site. Must not overlap vpc_cidr: it is routed over the tunnel."
   type        = string
   default     = "10.200.0.0/16"
 
@@ -286,16 +322,17 @@ variable "branch_vpc_cidr" {
   }
 }
 
-variable "branch_availability_zone" {
-  description = "AZ for the branch firewall and its subnets. Empty = availability_zones[0]."
+variable "branch_zone" {
+  description = "Zone for the branch firewall and its workload. Empty = zones[0]."
   type        = string
   default     = ""
 }
 
-variable "branch_instance_type" {
+variable "branch_machine_type" {
   description = <<-EOT
-    EC2 type for the branch firewall. Empty = instance_type. Must be at least
-    as large as the VM-Series model its auth code licenses (see instance_type).
+    Machine type for the branch firewall. Empty = machine_type. Must be at
+    least as large as the VM-Series model its auth code licenses (see
+    machine_type).
   EOT
   type        = string
   default     = ""
@@ -327,7 +364,7 @@ variable "ipsec_psk" {
 }
 
 variable "tunnel_cidr" {
-  description = "/30 for the tunnel interfaces: .1 on the HA pair, .2 on the branch (tunnel monitoring pings .1)."
+  description = "/30 for the tunnel interfaces: .1 on the HA pair, .2 on the branch (tunnel monitoring pings the other end)."
   type        = string
   default     = "169.254.100.0/30"
 }

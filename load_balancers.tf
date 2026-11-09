@@ -1,0 +1,149 @@
+###############################################################################
+# Load balancers: how traffic follows the active firewall
+#
+#   external passthrough NLB  floating IP (all protocols, all ports) -> nic0
+#   internal passthrough NLB  10.x.3.100, next hop of 0.0.0.0/0 in trust -> nic2
+#
+# Both firewalls are backends of both load balancers. Each health check opens
+# TCP 443 to the load balancer's own address, which each firewall carries on
+# a loopback interface (loopback.1 = floating IP, loopback.2 = internal NLB
+# IP) with an interface management profile that answers HTTPS. A passive
+# PAN-OS node's dataplane does not answer, so only the active node is healthy
+# and both load balancers send everything to it. On failover the new active
+# node starts answering and the old one stops: no API calls, no route edits.
+#
+# Passthrough means no address translation: packets reach the firewall with
+# the floating IP still as their destination, which is why the PAN-OS NAT
+# rules and the IKE gateway use the floating IP itself.
+###############################################################################
+
+# One unmanaged instance group per firewall (instance groups are zonal).
+resource "google_compute_instance_group" "fw" {
+  for_each = local.firewalls
+
+  name      = "${each.value.name}-ig"
+  zone      = each.value.zone
+  instances = [google_compute_instance.fw[each.key].self_link]
+}
+
+locals {
+  # Detection takes check_interval x unhealthy_threshold = about 6 s.
+  health_check = {
+    check_interval_sec  = 3
+    timeout_sec         = 2
+    healthy_threshold   = 2
+    unhealthy_threshold = 2
+  }
+}
+
+# ---- External: the floating IP ---------------------------------------------
+resource "google_compute_region_health_check" "untrust" {
+  name   = "${var.name_prefix}-untrust-hc"
+  region = var.region
+
+  check_interval_sec  = local.health_check.check_interval_sec
+  timeout_sec         = local.health_check.timeout_sec
+  healthy_threshold   = local.health_check.healthy_threshold
+  unhealthy_threshold = local.health_check.unhealthy_threshold
+
+  tcp_health_check {
+    port = local.hc_port
+  }
+
+  log_config {
+    enable = true
+  }
+}
+
+resource "google_compute_region_backend_service" "untrust" {
+  name                  = "${var.name_prefix}-untrust"
+  region                = var.region
+  load_balancing_scheme = "EXTERNAL"
+  protocol              = "UNSPECIFIED" # L3_DEFAULT: TCP, UDP, ESP, ICMP, ...
+  health_checks         = [google_compute_region_health_check.untrust.id]
+
+  dynamic "backend" {
+    for_each = google_compute_instance_group.fw
+    content {
+      group          = backend.value.id
+      balancing_mode = "CONNECTION"
+    }
+  }
+
+  # Move existing flows off a node the moment it turns unhealthy, rather than
+  # pinning them to the old active firewall.
+  connection_tracking_policy {
+    connection_persistence_on_unhealthy_backends = "NEVER_PERSIST"
+  }
+}
+
+resource "google_compute_forwarding_rule" "untrust" {
+  name                  = "${var.name_prefix}-floating-ip"
+  region                = var.region
+  load_balancing_scheme = "EXTERNAL"
+  ip_address            = google_compute_address.floating.address
+  ip_protocol           = "L3_DEFAULT"
+  all_ports             = true
+  backend_service       = google_compute_region_backend_service.untrust.id
+}
+
+# ---- Internal: the workloads' next hop -------------------------------------
+resource "google_compute_address" "trust_lb" {
+  name         = "${var.name_prefix}-trust-lb"
+  region       = var.region
+  address_type = "INTERNAL"
+  subnetwork   = google_compute_subnetwork.hub["trust"].id
+  address      = local.trust_lb_ip
+}
+
+resource "google_compute_region_health_check" "trust" {
+  name   = "${var.name_prefix}-trust-hc"
+  region = var.region
+
+  check_interval_sec  = local.health_check.check_interval_sec
+  timeout_sec         = local.health_check.timeout_sec
+  healthy_threshold   = local.health_check.healthy_threshold
+  unhealthy_threshold = local.health_check.unhealthy_threshold
+
+  tcp_health_check {
+    port = local.hc_port
+  }
+
+  log_config {
+    enable = true
+  }
+}
+
+resource "google_compute_region_backend_service" "trust" {
+  name                  = "${var.name_prefix}-trust"
+  region                = var.region
+  load_balancing_scheme = "INTERNAL"
+  protocol              = "UNSPECIFIED"
+  # Selects nic2 (trust) on the backends, whose instance groups are on nic0.
+  network       = google_compute_network.hub["trust"].id
+  health_checks = [google_compute_region_health_check.trust.id]
+
+  dynamic "backend" {
+    for_each = google_compute_instance_group.fw
+    content {
+      group          = backend.value.id
+      balancing_mode = "CONNECTION"
+    }
+  }
+
+  connection_tracking_policy {
+    connection_persistence_on_unhealthy_backends = "NEVER_PERSIST"
+  }
+}
+
+resource "google_compute_forwarding_rule" "trust" {
+  name                  = "${var.name_prefix}-trust-lb"
+  region                = var.region
+  load_balancing_scheme = "INTERNAL"
+  ip_address            = google_compute_address.trust_lb.address
+  ip_protocol           = "L3_DEFAULT"
+  all_ports             = true
+  network               = google_compute_network.hub["trust"].id
+  subnetwork            = google_compute_subnetwork.hub["trust"].id
+  backend_service       = google_compute_region_backend_service.trust.id
+}

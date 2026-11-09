@@ -2,13 +2,13 @@
 <!--
   PAN-OS bootstrap configuration - ${hostname} (standalone branch firewall)
 
-  Interface map (AWS ENI device index -> PAN-OS interface):
-    eth0 -> management   : admin/API access, licensing, content updates
-    eth1 -> ethernet1/1  : untrust / internet side, IPsec endpoint (DHCP from AWS)
-    eth2 -> ethernet1/2  : trust / inside (DHCP from AWS)
+  Interface map (Google Cloud NIC -> PAN-OS interface, no management swap):
+    nic0 -> management   : admin/API access, licensing, content updates
+    nic1 -> ethernet1/1  : untrust / internet side, IPsec endpoint (DHCP)
+    nic2 -> ethernet1/2  : trust / inside (DHCP)
 
   The IPsec tunnel to the HA pair (tunnel.1, zone "vpn", IKE gateway, crypto
-  profiles, the route to the security VPC and the VPN rules) is not here:
+  profiles, the route to the security site and the VPN rules) is not here:
   scripts/configure.py adds it over the XML API, which encrypts the
   pre-shared key, and configures the pair's end the same way.
 -->
@@ -53,13 +53,14 @@
           </type>
           <dns-setting>
             <servers>
-              <primary>169.254.169.253</primary>
-              <secondary>1.1.1.1</secondary>
+              <!-- Google Cloud metadata server DNS -->
+              <primary>169.254.169.254</primary>
+              <secondary>8.8.8.8</secondary>
             </servers>
           </dns-setting>
           <ntp-servers>
             <primary-ntp-server>
-              <ntp-server-address>169.254.169.123</ntp-server-address>
+              <ntp-server-address>169.254.169.254</ntp-server-address>
             </primary-ntp-server>
             <secondary-ntp-server>
               <ntp-server-address>time.google.com</ntp-server-address>
@@ -84,7 +85,7 @@
       <network>
         <interface>
           <ethernet>
-            <!-- eth1: untrust, IPsec endpoint -->
+            <!-- nic1: untrust, IPsec endpoint -->
             <entry name="ethernet1/1">
               <layer3>
                 <dhcp-client>
@@ -94,7 +95,7 @@
                 <interface-management-profile>mgmt-ping</interface-management-profile>
               </layer3>
             </entry>
-            <!-- eth2: trust -->
+            <!-- nic2: trust -->
             <entry name="ethernet1/2">
               <layer3>
                 <dhcp-client>
@@ -109,8 +110,8 @@
 
         <profiles>
           <interface-management-profile>
-            <!-- Also applied to tunnel.1 by configure.py: the pair's tunnel
-                 interface answers the branch's tunnel-monitor pings with it. -->
+            <!-- Also applied to tunnel.1 by configure.py: each end's tunnel
+                 interface answers the other's tunnel-monitor pings with it. -->
             <entry name="mgmt-ping">
               <ping>yes</ping>
             </entry>

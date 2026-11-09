@@ -1,13 +1,14 @@
 #!/bin/bash
-# Test web server for the workload instances (EC2 user_data at first boot).
+# Test web server for the workload VMs (Compute Engine startup-script).
 #
-# Serves a page on :80 with this instance's private IP, instance ID and AZ,
-# read from IMDSv2 when the service starts. Uses only what ships with Amazon
-# Linux 2023 (python3, curl), so it works before the firewalls pass traffic.
+# Serves a page on :80 with this VM's private IP, name and zone, read from the
+# metadata server when the service starts. Uses only what ships with the
+# Debian image (python3, curl), so it works before the firewalls pass traffic.
 #
-# To (re)install on a running instance:
-#   aws ssm send-command --document-name AWS-RunShellScript \
-#     --instance-ids <id> --parameters commands="$(cat scripts/workload-web.sh)"
+# Startup scripts run on every boot, so this is idempotent. To (re)install on
+# a running VM:
+#   gcloud compute ssh <name> --zone <zone> --tunnel-through-iap \
+#     --command 'sudo google_metadata_script_runner startup'
 set -euo pipefail
 
 mkdir -p /opt/web /var/www
@@ -15,18 +16,16 @@ mkdir -p /opt/web /var/www
 cat > /opt/web/render.sh <<'RENDER'
 #!/bin/bash
 set -euo pipefail
-TOKEN=$(curl -sf -X PUT http://169.254.169.254/latest/api/token \
-  -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
-md() { curl -sf -H "X-aws-ec2-metadata-token: $TOKEN" "http://169.254.169.254/latest/meta-data/$1"; }
-IP=$(md local-ipv4)
-ID=$(md instance-id)
-AZ=$(md placement/availability-zone)
+md() { curl -sf -H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/instance/$1"; }
+IP=$(md network-interfaces/0/ip)
+NAME=$(md name)
+ZONE=$(md zone | awk -F/ '{print $NF}')
 cat > /var/www/index.html <<HTML
 <!doctype html>
 <html><head><title>$IP</title></head>
 <body style="font-family:sans-serif;margin:3em">
 <h1>$IP</h1>
-<p>instance $ID &middot; $AZ</p>
+<p>instance $NAME &middot; $ZONE</p>
 </body></html>
 HTML
 # Plain-text variant for scripts: curl http://<floating-ip>/ip
@@ -36,7 +35,7 @@ chmod 755 /opt/web/render.sh
 
 cat > /etc/systemd/system/web-test.service <<'UNIT'
 [Unit]
-Description=Test web server (shows instance IP from IMDS)
+Description=Test web server (shows instance IP from the metadata server)
 After=network-online.target
 Wants=network-online.target
 
