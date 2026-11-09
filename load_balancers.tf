@@ -118,7 +118,10 @@ resource "google_compute_region_backend_service" "trust" {
   name                  = "${var.name_prefix}-trust"
   region                = var.region
   load_balancing_scheme = "INTERNAL"
-  protocol              = "UNSPECIFIED"
+  # TCP, not UNSPECIFIED (L3_DEFAULT): Google Cloud rejects an L3_DEFAULT
+  # forwarding rule as a route's next hop. Used as a next hop, the internal
+  # NLB forwards every protocol (TCP, UDP, ICMP, ...) whatever this says.
+  protocol = "TCP"
   # Selects nic2 (trust) on the backends, whose instance groups are on nic0.
   network       = google_compute_network.hub["trust"].id
   health_checks = [google_compute_region_health_check.trust.id]
@@ -141,7 +144,7 @@ resource "google_compute_forwarding_rule" "trust" {
   region                = var.region
   load_balancing_scheme = "INTERNAL"
   ip_address            = google_compute_address.trust_lb.address
-  ip_protocol           = "L3_DEFAULT"
+  ip_protocol           = "TCP" # see the backend service; all protocols as a next hop
   all_ports             = true
   network               = google_compute_network.hub["trust"].id
   subnetwork            = google_compute_subnetwork.hub["trust"].id
