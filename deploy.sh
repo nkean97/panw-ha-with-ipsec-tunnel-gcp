@@ -86,7 +86,7 @@ printf '  account %s\n  project %s\n  region  %s\n' "$ACCOUNT" "$PROJECT" "$REGI
 
 if [[ $VERIFY_ONLY -eq 1 ]]; then
   bold "==> Running post-deploy verification only"
-  exec python3 scripts/configure.py --verify-only
+  exec python3 -u scripts/configure.py --verify-only
 fi
 
 ###############################################################################
@@ -289,7 +289,8 @@ yellow "VM-Series takes 10-20 minutes to boot and apply its bootstrap config."
 yellow "configure.py polls the management API until it answers."
 echo
 
-python3 scripts/configure.py || {
+# -u: stream progress even when the output is redirected to a file.
+python3 -u scripts/configure.py || {
   red "Post-deploy configuration reported problems - see above."
   red "Infrastructure is up. Finish configuration with 'python3 scripts/configure.py'"
   red "(safe to re-run); './deploy.sh --verify' only checks, it changes nothing."
