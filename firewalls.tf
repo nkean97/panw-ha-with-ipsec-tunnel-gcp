@@ -113,6 +113,7 @@ resource "google_compute_instance" "fw" {
     google_storage_bucket_object.authcodes,
     google_storage_bucket_object.empty_dirs,
     google_storage_bucket_iam_member.fw_bootstrap_read,
+    google_project_iam_member.vmseries,
   ]
 
   lifecycle {

@@ -213,7 +213,7 @@ resource "google_compute_firewall" "branch_iap_ssh" {
 }
 
 ###############################################################################
-# Service account: read only its own bootstrap bucket. It has nothing else.
+# Service account: of the bootstrap buckets, only its own. No failover permissions.
 ###############################################################################
 
 resource "google_service_account" "branch_fw" {
@@ -224,13 +224,8 @@ resource "google_service_account" "branch_fw" {
   description  = "Bootstrap read for the branch VM-Series"
 }
 
-resource "google_project_iam_member" "branch_fw_logging" {
-  count = local.branch_enabled
-
-  project = var.project_id
-  role    = "roles/logging.logWriter"
-  member  = "serviceAccount:${google_service_account.branch_fw[0].email}"
-}
+# Project roles: the same read-only VM-Series set as the pair, in
+# service_accounts.tf.
 
 ###############################################################################
 # Bootstrap package, in its own bucket
@@ -388,6 +383,7 @@ resource "google_compute_instance" "branch_fw" {
     google_storage_bucket_object.branch_bootstrap,
     google_storage_bucket_object.branch_authcodes,
     google_storage_bucket_iam_member.branch_fw_bootstrap_read,
+    google_project_iam_member.vmseries,
   ]
 
   lifecycle {
