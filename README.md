@@ -369,6 +369,10 @@ Two details found on the first deploy:
   rebuilt with the firewall. With the instance listed inside the group,
   `terraform apply -replace` on a firewall left both groups empty and both
   load balancers with no backends.
+- Connection draining is 10 seconds instead of Google Cloud's 300-second
+  default. Draining applies only when a firewall is removed from its group
+  (a rebuild or teardown), never to health-check failover; at the default,
+  every teardown waited five minutes per firewall.
 
 **2. Passthrough means no translation, so the floating IP lives on the firewall.**
 Passthrough load balancers deliver packets with their original destination.

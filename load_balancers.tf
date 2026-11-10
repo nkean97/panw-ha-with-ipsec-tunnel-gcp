@@ -91,6 +91,11 @@ resource "google_compute_region_backend_service" "untrust" {
   connection_tracking_policy {
     connection_persistence_on_unhealthy_backends = "NEVER_PERSIST"
   }
+
+  # Draining applies only when a firewall is REMOVED from its instance group
+  # (rebuild, teardown), not to health-check failover. The 300 s default made
+  # every teardown wait five minutes per firewall.
+  connection_draining_timeout_sec = 10
 }
 
 resource "google_compute_forwarding_rule" "untrust" {
@@ -153,6 +158,11 @@ resource "google_compute_region_backend_service" "trust" {
   connection_tracking_policy {
     connection_persistence_on_unhealthy_backends = "NEVER_PERSIST"
   }
+
+  # Draining applies only when a firewall is REMOVED from its instance group
+  # (rebuild, teardown), not to health-check failover. The 300 s default made
+  # every teardown wait five minutes per firewall.
+  connection_draining_timeout_sec = 10
 }
 
 resource "google_compute_forwarding_rule" "trust" {
