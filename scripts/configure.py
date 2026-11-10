@@ -1186,7 +1186,13 @@ def failover_test(firewalls, inputs, settle=180):
     web = inputs.get("inbound", {}).get("enabled")
     fip = inputs["floating_ip"]
     if web:
-        got = probe_web(fip)
+        # Same patience as verify_web: one slow first request is not an outage.
+        got = None
+        for _ in range(3):
+            got = probe_web(fip, timeout=5)
+            if got:
+                break
+            time.sleep(3)
         (ok if got else warn)("Before: http://%s/ -> %s" % (fip, got or "no answer"))
     info("Active node is %s. Suspending it..." % active_name)
     suspended_at = time.time()

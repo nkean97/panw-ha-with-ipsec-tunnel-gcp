@@ -81,17 +81,17 @@ backends of two load balancers:
 Each load balancer's health check probes the firewall itself, and only the
 **active** firewall's dataplane answers. If the active firewall fails, the
 passive one takes over, starts answering the health checks, and both load
-balancers move to it. On the deployed stack both load balancers had moved
-about **10 seconds** after the active firewall was suspended, and the
-published web site answered again through the new active firewall within
-about **35 seconds**.
+balancers move to it. In two failover tests on the deployed stack both load
+balancers had moved about **10 seconds** after the active firewall was
+suspended, and the published web site answered again through the new active
+firewall within **20 to 35 seconds**.
 
 The branch firewall's tunnel peer is the floating IP, not either firewall's
 own address, so nothing changes at the branch. Both nodes of the pair carry
 the floating IP on a loopback interface, so the IPsec security associations
-(SAs) the new active firewall inherits over HA2 are addressed correctly. On
-the deployed stack the tunnel carried traffic through the new active
-firewall as soon as it was checked, with no renegotiation. If the inherited
+(SAs) the new active firewall inherits over HA2 are addressed correctly. In
+the two tests the tunnel carried traffic through the new active firewall
+within **0 to 17 seconds** of the web site recovering. If the inherited
 SAs ever fail to carry traffic, the tunnel monitors on both ends renegotiate
 (design note 14). `configure.py --failover-test` checks the tunnel again
 after each failover.
@@ -450,9 +450,10 @@ this firewall's own IKE source as both source and destination.
 **14. Both ends monitor the tunnel.**
 HA2 copies the active firewall's IPsec SAs to the passive one. Their local
 address is the floating IP, which the new active firewall also owns, so they
-keep working after a failover: on the deployed stack the tunnel carried
-traffic through the new active firewall at the first check, with no
-renegotiation. IKE SAs are not copied, though. If the inherited SAs do not carry traffic, the new active firewall's
+keep working after a failover: in two tests the tunnel carried traffic
+through the new active firewall within 0 to 17 seconds of the data path
+recovering, well inside the ~15 s it takes the tunnel monitor to declare
+it down. IKE SAs are not copied, though. If the inherited SAs do not carry traffic, the new active firewall's
 tunnel monitor fails (about 15 s: 5 pings 3 s apart) and, with no IKE SA to
 rekey inside, it negotiates a fresh one, which the branch accepts in place
 of its stale one. With only the branch monitoring, a branch can keep
@@ -571,11 +572,11 @@ checks). `./destroy.sh` removes everything.
 ## Known trade-offs
 
 - **Failover waits on health checks**: the load balancers moved in about 10
-  seconds and the published site answered again in about 35 seconds
-  (measured), because recovery waits on PAN-OS promoting the passive node
-  and on two failed health checks. The tunnel recovered with the data path;
-  it would take longer only if the inherited SAs had to be renegotiated
-  (design note 14).
+  seconds and the published site answered again in 20 to 35 seconds
+  (measured twice), because recovery waits on PAN-OS promoting the passive
+  node and on two failed health checks. The tunnel followed within another
+  0 to 17 seconds; it would take longer only if the inherited SAs had to be
+  renegotiated (design note 14).
 - **Half the pair's capacity idles**: the passive firewall passes no traffic.
 - **Two firewalls in the pair, no horizontal scaling.**
 - **Policy sync is a command, not automatic** (see design note 6). Panorama

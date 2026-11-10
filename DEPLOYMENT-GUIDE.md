@@ -35,9 +35,10 @@ threat protection updates.
 
 You will then deliberately take down the active firewall at the main site
 and watch the passive one take over. On the deployed stack the load
-balancers switched in about 10 seconds, the web page came back in about 35
-seconds, and the tunnel from the branch kept working through the new active
-firewall, without any change at the branch.
+balancers switched in about 10 seconds, the web page came back in 20 to 35
+seconds, and the tunnel from the branch was carrying traffic through the new
+active firewall within seconds after that, without any change at the
+branch.
 
 **Time required:** about an hour, most of it waiting.
 **Cost while running:** roughly **$2.50 per hour (about $60 per day)**; see
@@ -976,18 +977,19 @@ active firewall, again with nobody touching anything.
 
 ### What success looks like
 
-The times below were measured on the deployed stack; yours will be close.
+The times below were measured in two failover tests on the deployed stack;
+yours will be close.
 
 1. The passive firewall becomes `active` within a few seconds.
 2. Both load balancers mark the old firewall unhealthy and the new one
    healthy: about **10 seconds** after the suspend (two missed health checks
    3 seconds apart, and two successful ones on the new firewall).
-3. The web page answers again, from the **same** server: about **35
+3. The web page answers again, from the **same** server: **20 to 35
    seconds** after the suspend.
 4. The tunnel carries traffic between the sites through the new active
-   firewall straight away: the security associations it inherited are
-   addressed to the floating IP, which it owns too, so nothing has to be
-   renegotiated.
+   firewall within **0 to 17 seconds** after that: the security
+   associations it inherited are addressed to the floating IP, which it
+   owns too, so nothing has to be renegotiated.
 
 **Connections that were open during the failover may be reset**, so clients
 reconnect; new connections work as soon as the load balancers switch.
