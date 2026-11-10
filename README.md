@@ -13,7 +13,7 @@
 > of using it.
 
 Terraform and Python that build **three Palo Alto Networks VM-Series
-firewalls** in Google Cloud (project `YOUR-PROJECT-ID`, region `us-central1`):
+firewalls** in a Google Cloud project of your choice (region `us-central1` by default):
 
 1. **A security site with an active/passive high-availability (HA) pair**,
    one firewall in each of two zones. Test servers sit behind the pair in two
@@ -103,12 +103,32 @@ after each failover.
 ```bash
 gcloud auth login                         # the gcloud CLI
 gcloud auth application-default login     # credentials Terraform uses
+cp terraform.tfvars.example terraform.tfvars
+open -e terraform.tfvars                  # set the required values below
 ./deploy.sh                               # check, plan, confirm, build, configure, verify
 ```
 
-Before the first run, put your BYOL auth code(s) in `terraform.tfvars`.
-`panos_auth_codes` must cover three firewalls, or set `branch_auth_codes`
-separately for the branch (see [Licensing](#licensing)).
+### Required values: set these in `terraform.tfvars`
+
+This repository contains no project IDs, license codes or other
+deployment-specific values. You provide them in `terraform.tfvars`, which is
+**git-ignored**, so they never leave your machine. Never put them in any
+committed file.
+
+| Variable | Required | What to put there |
+|---|---|---|
+| `project_id` | **yes** | Your Google Cloud project ID |
+| `panos_auth_codes` | **yes**, for `license_type = "byol"` | Your VM-Series auth code from the Palo Alto Networks support portal. It must cover three firewalls, or set `branch_auth_codes` (see [Licensing](#licensing)) |
+| `branch_auth_codes` | no | A separate auth code for the branch firewall |
+| `mgmt_allowed_cidrs` | recommended | Who may reach the firewalls' management pages (see [Operating notes](#operating-notes)) |
+
+If you skip the copy step, `./deploy.sh` writes a starter
+`terraform.tfvars` on its first run and stops so you can fill it in. It
+refuses to continue while `project_id` or `panos_auth_codes` still hold
+their placeholders. Every other setting is optional and listed, with its
+default, in `terraform.tfvars.example`. The PAN-OS admin password, SSH key
+and IPsec pre-shared key are generated for you into `.secrets/`, which is
+also git-ignored.
 
 Allow about **35 minutes**: roughly 5 for Terraform, then 10 to 20 while the
 firewalls boot, then several minutes of configuration and content

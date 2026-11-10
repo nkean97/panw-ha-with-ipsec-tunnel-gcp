@@ -1,6 +1,13 @@
 ###############################################################################
-# Copy to terraform.tfvars and edit. deploy.sh generates a minimal one for you
-# on first run if this file has not been copied.
+# Copy to terraform.tfvars and edit. deploy.sh writes a minimal one for you on
+# first run if this file has not been copied, then stops so you can fill it in.
+#
+# terraform.tfvars is git-ignored. Your project ID, license auth codes and any
+# other deployment-specific values belong there, and never in a committed file.
+#
+# REQUIRED -- the deployment will not run without these:
+#   project_id         your Google Cloud project ID
+#   panos_auth_codes   your VM-Series auth code (when license_type = "byol")
 ###############################################################################
 
 project_id  = "YOUR-PROJECT-ID"

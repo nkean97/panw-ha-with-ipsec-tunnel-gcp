@@ -18,7 +18,7 @@ firewalls, high availability (HA) or IPsec before. Every command is
 copy-paste, and after each one this guide tells you what you should see.
 
 **What you will end up with:** three Palo Alto firewalls in Google Cloud
-(project `YOUR-PROJECT-ID`, region `us-central1`), in two separate sites, joined
+(in your own project, region `us-central1` by default), in two separate sites, joined
 by an encrypted tunnel:
 
 1. **The main site: a high-availability pair.** Two firewalls in different
@@ -304,6 +304,9 @@ and click **Allow**. Terminal then prints `You are now logged in as
 
 ## 2.2 — Choose the project
 
+Throughout this guide, **replace `YOUR-PROJECT-ID` with your own Google
+Cloud project ID** (shown on the Google Cloud console's project picker).
+
 ```bash
 gcloud config set project YOUR-PROJECT-ID
 ```
@@ -417,7 +420,7 @@ gcloud compute images describe vmseries-flex-byol-11215 \
 
 ---
 
-# Part 3 — Preview the build and add your license codes
+# Part 3 — Add your deployment values and preview the build
 
 Go to the project folder (wherever you unpacked or cloned it; this guide
 uses `~/Downloads/panw-ha-gcp` as the example):
@@ -443,11 +446,12 @@ the build needs, which is free):
 | Stage | What it means | Good output |
 |---|---|---|
 | Checking prerequisites | Your tools are present; the password-hashing code passes its self-test | `password hashing self-test passed` |
+| Your deployment values | `terraform.tfvars` exists and has your project ID. On the first run it writes a starter file and **stops** | `project_id set in terraform.tfvars` |
 | Checking Google Cloud access | gcloud is logged in, ADC exists, the project is reachable | your account, `project YOUR-PROJECT-ID`, `region us-central1` |
 | Enabling the Google Cloud APIs | Compute Engine, Cloud Storage, IAM, IAP and OS Login are switched on | `compute, storage, iam, iap, oslogin enabled` |
 | Checking the VM-Series image | The PAN-OS 11.2.15 image exists and you can see it | `image vmseries-flex-byol-11215 (license_type=byol)` |
 | Checking the regional vCPU quota | Your project may run enough compute | `vCPU quota is sufficient` |
-| Preparing terraform.tfvars | First run only: writes your settings file with your current public IP | `wrote terraform.tfvars (management locked to <your IP>/32)` |
+| Checking terraform.tfvars | Your license code is set | `using terraform.tfvars` |
 | terraform init / validate | Downloads providers, checks the code | `Success! The configuration is valid.` |
 | terraform plan | Lists what would be created | `Plan: NN to add, 0 to change, 0 to destroy.` |
 
@@ -459,9 +463,18 @@ The quota stage shows a line per quota, for example:
   vCPU quota is sufficient
 ```
 
-On the very first run it stops after **Preparing terraform.tfvars** with
-`license_type is byol but panos_auth_codes is not set in terraform.tfvars`.
-That is expected: add your license codes (3.1) and run it again.
+**On the very first run it stops early, on purpose**, after writing a
+starter `terraform.tfvars`:
+
+```
+==> Your deployment values (terraform.tfvars)
+  Wrote a starter terraform.tfvars (management locked to <your IP>/32).
+  Edit it: set project_id and panos_auth_codes, then run ./deploy.sh again.
+```
+
+Fill in your values (3.1) and run it again. Until you do, it stops with
+`project_id is not set in terraform.tfvars` or `panos_auth_codes is not set
+in terraform.tfvars`.
 
 When it gets all the way through, it ends with
 `Plan written to ./tfplan. Apply with: terraform apply tfplan` and nothing
@@ -469,17 +482,28 @@ has been built. The exact number to add varies by version (well over 100
 with the branch site); what matters is **`0 to destroy`** and no red
 `Error:`.
 
-## 3.1 — License codes
+## 3.1 — Your deployment values (required)
 
-Each firewall licenses itself with Palo Alto the first time it starts, using
-an **auth code** from the Palo Alto Customer Support Portal. Open your
-settings file:
+Nothing specific to you is stored in this project's code. Your **Google
+Cloud project ID** and your **license auth code(s)** go only in
+`terraform.tfvars`, which is git-ignored: it never leaves your machine and is
+never committed or pushed. Do not put them in any other file.
+
+Open your settings file:
 
 ```bash
 open -e terraform.tfvars
 ```
 
-Choose one of these:
+**1. Your project ID (required).** Replace the placeholder:
+
+```hcl
+project_id = "YOUR-PROJECT-ID"
+```
+
+**2. Your license auth code(s) (required for BYOL).** Each firewall licenses
+itself with Palo Alto the first time it starts, using an **auth code** from
+the Palo Alto Customer Support Portal. Choose one of these:
 
 - **One code for all three firewalls.** Put it on the `panos_auth_codes`
   line. The code must have **three** seats (FW-A, FW-B and the branch).
@@ -494,8 +518,12 @@ Choose one of these:
   ```
 
 `deploy.sh` prints a `NOTE` when the branch is reusing `panos_auth_codes`, as
-a reminder about the seat count. `terraform.tfvars` is never committed to
-git, so the codes stay private.
+a reminder about the seat count.
+
+Everything else in `terraform.tfvars` is optional; `terraform.tfvars.example`
+lists every setting with its default. The admin password, SSH key and IPsec
+pre-shared key are generated for you into `.secrets/`, which is git-ignored
+too.
 
 > **The firewall size must match the license.** The firewalls are
 > `n2-standard-16` (16 vCPUs, 64 GB memory), sized for the VM-700 model. The

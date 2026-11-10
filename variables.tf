@@ -3,9 +3,13 @@
 ###############################################################################
 
 variable "project_id" {
-  description = "Google Cloud project to deploy into."
+  description = "Google Cloud project ID to deploy into. Required: set it in terraform.tfvars."
   type        = string
-  default     = "YOUR-PROJECT-ID"
+
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9-]{4,28}[a-z0-9]$", var.project_id))
+    error_message = "project_id must be a Google Cloud project ID (6-30 characters: lower-case letters, digits, hyphens)."
+  }
 }
 
 variable "region" {
