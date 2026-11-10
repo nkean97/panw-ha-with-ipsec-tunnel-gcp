@@ -21,9 +21,25 @@
 resource "google_compute_instance_group" "fw" {
   for_each = local.firewalls
 
-  name      = "${each.value.name}-ig"
-  zone      = each.value.zone
-  instances = [google_compute_instance.fw[each.key].self_link]
+  name = "${each.value.name}-ig"
+  zone = each.value.zone
+}
+
+# Membership is its own resource, rebuilt whenever its firewall is. With the
+# instance listed inside the group instead, replacing a firewall
+# (terraform apply -replace=...) left both groups EMPTY: deleting the old VM
+# drops it from the group, and the in-place update never added the new one,
+# so both load balancers had no backends.
+resource "google_compute_instance_group_membership" "fw" {
+  for_each = local.firewalls
+
+  zone           = each.value.zone
+  instance_group = google_compute_instance_group.fw[each.key].name
+  instance       = google_compute_instance.fw[each.key].self_link
+
+  lifecycle {
+    replace_triggered_by = [google_compute_instance.fw[each.key].id]
+  }
 }
 
 locals {

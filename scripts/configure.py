@@ -880,20 +880,23 @@ def update_content_type(fw, label, kind, settle=600):
     req = "<request><%s><upgrade>%%s</upgrade></%s></request>" % (kind, kind)
     # Straight after first boot the license and the update-server connection
     # are still settling, and the check fails for a few minutes.
+    # Seen on Google Cloud: just after licensing the check succeeds but offers
+    # no Antivirus releases yet, so an empty answer is retried too.
     deadline = time.time() + settle
     while True:
         try:
             root = fw.op(req % "<check></check>", timeout=180)
-            break
+            entries = [e for e in root.iter("entry") if e.findtext("version")]
+            if entries:
+                break
+            reason = "no releases offered yet"
         except PanOSError as exc:
-            if time.time() >= deadline:
-                raise
-            print("  %s %s: %s check not ready (%s); retrying"
-                  % (_c("...", Colors.DIM), fw.name, label, str(exc)[-60:]), end="\r", flush=True)
-            time.sleep(30)
-    entries = [e for e in root.iter("entry") if e.findtext("version")]
-    if not entries:
-        raise PanOSError("%s: no %s releases offered" % (fw.name, label))
+            reason = str(exc)[-60:]
+        if time.time() >= deadline:
+            raise PanOSError("%s: %s check: %s" % (fw.name, label, reason))
+        print("  %s %s: %s check not ready (%s); retrying"
+              % (_c("...", Colors.DIM), fw.name, label, reason), end="\r", flush=True)
+        time.sleep(30)
     latest = max(entries, key=lambda e: _version_key(e.findtext("version")))
     version = latest.findtext("version")
     # Checked before the threat license is active, the firewall offers the
