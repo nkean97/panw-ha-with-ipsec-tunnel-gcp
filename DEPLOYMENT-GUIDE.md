@@ -34,17 +34,10 @@ All three run PAN-OS 11.2.15, license themselves, and install the latest
 threat protection updates.
 
 You will then deliberately take down the active firewall at the main site
-and watch the passive one take over. The web page is expected to come back
-within roughly 5 to 15 seconds, and the tunnel from the branch to keep
-working (or rebuild itself) on the new active firewall within a minute,
-without any change at the branch.
-
-> **About the timings in this guide.** This project was first built and
-> measured on another cloud. The Google Cloud version uses a different
-> failover mechanism (load balancer health checks, explained below), and its
-> timings have **not yet been measured**. Every number here is what the
-> design is expected to deliver. `configure.py` prints the real times when
-> you run the failover test; note them on your first deployment.
+and watch the passive one take over. On the deployed stack the load
+balancers switched in about 10 seconds, the web page came back in about 35
+seconds, and the tunnel from the branch kept working through the new active
+firewall, without any change at the branch.
 
 **Time required:** about an hour, most of it waiting.
 **Cost while running:** roughly **$2.50 per hour (about $60 per day)**; see
@@ -367,7 +360,7 @@ covers all of it. Without Owner, ask for these roles:
 | Storage Admin (`roles/storage.admin`) | The bootstrap buckets |
 | Service Account Admin (`roles/iam.serviceAccountAdmin`) | Creating the firewalls' and test servers' service accounts |
 | Service Account User (`roles/iam.serviceAccountUser`) | Attaching those service accounts to VMs, and OS Login to the test servers |
-| Project IAM Admin (`roles/resourcemanager.projectIamAdmin`) | Letting the service accounts write logs and metrics |
+| Project IAM Admin (`roles/resourcemanager.projectIamAdmin`) | Granting the service accounts their read-only project roles (logs, metrics, and the roles VM-Series needs to bootstrap) |
 | Service Usage Admin (`roles/serviceusage.serviceUsageAdmin`) | Enabling the APIs |
 | IAP-secured Tunnel User (`roles/iap.tunnelResourceAccessor`) | Reaching the test servers through IAP (Part 7) |
 | Compute OS Admin Login (`roles/compute.osAdminLogin`) | Logging in to the test servers with your Google account |
@@ -983,18 +976,18 @@ active firewall, again with nobody touching anything.
 
 ### What success looks like
 
-The times below are what the design is **expected** to deliver; they have
-not yet been measured on Google Cloud. `configure.py` prints the real
-figures; record them on your first run.
+The times below were measured on the deployed stack; yours will be close.
 
-1. The passive firewall becomes `active` (expected 1 to 3 seconds).
+1. The passive firewall becomes `active` within a few seconds.
 2. Both load balancers mark the old firewall unhealthy and the new one
-   healthy (expected **about 5 to 10 seconds**: two missed health checks 3
-   seconds apart, and two successful ones on the new firewall).
-3. The web page answers again, from the **same** server (expected within
-   about **5 to 15 seconds** of the failure).
+   healthy: about **10 seconds** after the suspend (two missed health checks
+   3 seconds apart, and two successful ones on the new firewall).
+3. The web page answers again, from the **same** server: about **35
+   seconds** after the suspend.
 4. The tunnel carries traffic between the sites through the new active
-   firewall (expected **well under a minute**; it may not drop at all).
+   firewall straight away: the security associations it inherited are
+   addressed to the floating IP, which it owns too, so nothing has to be
+   renegotiated.
 
 **Connections that were open during the failover may be reset**, so clients
 reconnect; new connections work as soon as the load balancers switch.
@@ -1400,11 +1393,9 @@ gcloud compute instances get-serial-port-output panw-ha-fw-a --zone us-central1-
   | grep -iE 'bootstrap|licen|CRITICAL|error' | tail -30
 ```
 
-Messages about failing to read the bootstrap bucket mean the firewall's
-service account can't read its bucket (`terraform apply` restores the
-permission; then rebuild the firewall as described under "every login is
-rejected" below). If the log looks healthy and the firewall reached the
-login prompt but the API never answers, you probably can't reach it: see the
+If the firewall reached a login prompt and the web page loads but every
+login is refused, bootstrap did not apply: see "every login is rejected"
+below. If the API never answers at all, you probably can't reach it: see the
 next problem.
 
 ## Problem: can't reach the firewall web pages
@@ -1462,8 +1453,25 @@ above.
 
 The login page loads, but `pandmin` and the password from
 `.secrets/admin_password` are refused, and `configure.py` reports
-`403 Invalid Credential`. Work out which of three causes it is:
+`403 Invalid Credential`. Work out which cause it is:
 
+0. **Bootstrap never applied (check this first).** Reboot one firewall and
+   read the login prompt it prints on the serial console:
+   ```bash
+   gcloud compute instances reset panw-ha-branch-fw --zone us-central1-a
+   # wait ~3 minutes, then:
+   gcloud compute instances get-serial-port-output panw-ha-branch-fw --zone us-central1-a \
+     | grep ' login:' | tail -1
+   ```
+   `panw-ha-branch-fw login:` means the configuration loaded. **`PA-VM
+   login:`** (the factory hostname) means it did not: the firewall booted
+   on factory settings, so `pandmin` doesn't exist. On this project's first
+   deploy that happened to all three firewalls, licensed or not, because
+   their service accounts had only log and metric roles. VM-Series needs the
+   read-only project roles in `service_accounts.tf` to bootstrap. Run
+   `terraform apply` to restore them, then rebuild the firewalls (below).
+   The first boot always prints `vm login:`, so only a **second** boot's
+   prompt tells you anything.
 1. **Try SSH as `admin` with the key.** If that works, log in and run
    `show system bootstrap status` and `show system info`.
 2. **The firewall isn't licensed.** Without a license PAN-OS never finishes
@@ -1585,7 +1593,11 @@ put it back by hand or rebuild that firewall.
 ## Problem: the web page doesn't answer
 
 1. `python3 scripts/configure.py --verify-only`: is a firewall active, and
-   is it the only `HEALTHY` one on both load balancers?
+   is it the only `HEALTHY` one on both load balancers? If the
+   "Load balancer health" step says **`no backends`**, the firewalls have
+   dropped out of their instance groups. Check with
+   `gcloud compute instance-groups unmanaged list-instances panw-ha-fw-a-ig --zone us-central1-a`;
+   `terraform apply` puts them back.
 2. Re-run `python3 scripts/configure.py`; it re-creates the inbound rules if
    they're missing.
 3. Is the web server running? Check over IAP:
@@ -1686,7 +1698,9 @@ requires two-step verification for OS Login, `gcloud` prompts for it.
    code must cover three firewalls; set `branch_auth_codes` to give it its
    own code.
 2. **`check not ready` for several minutes, then a failure:** the firewall
-   could not reach Palo Alto's update servers yet. Re-run
+   could not reach Palo Alto's update servers yet, or (seen on the first
+   deploy, for Antivirus) the server offered no releases in the minutes
+   after licensing. `configure.py` retries both for 10 minutes. Re-run
    `python3 scripts/configure.py`; it skips anything already installed.
 
 ## Problem: `terraform apply` failed partway through

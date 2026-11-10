@@ -81,17 +81,19 @@ backends of two load balancers:
 Each load balancer's health check probes the firewall itself, and only the
 **active** firewall's dataplane answers. If the active firewall fails, the
 passive one takes over, starts answering the health checks, and both load
-balancers move to it. Detection takes about 6 seconds (two failed checks 3
-seconds apart), so the published web site is **expected** to answer again
-within roughly 5 to 15 seconds of a failure. Measure it on your deploy with
-`configure.py --failover-test`.
+balancers move to it. On the deployed stack both load balancers had moved
+about **10 seconds** after the active firewall was suspended, and the
+published web site answered again through the new active firewall within
+about **35 seconds**.
 
 The branch firewall's tunnel peer is the floating IP, not either firewall's
 own address, so nothing changes at the branch. Both nodes of the pair carry
 the floating IP on a loopback interface, so the IPsec security associations
-(SAs) the new active firewall inherits over HA2 are addressed correctly. If
-they still do not carry traffic, the tunnel monitors on both ends renegotiate
-(design note 10). `configure.py --failover-test` checks the tunnel again
+(SAs) the new active firewall inherits over HA2 are addressed correctly. On
+the deployed stack the tunnel carried traffic through the new active
+firewall as soon as it was checked, with no renegotiation. If the inherited
+SAs ever fail to carry traffic, the tunnel monitors on both ends renegotiate
+(design note 14). `configure.py --failover-test` checks the tunnel again
 after each failover.
 
 ---
@@ -178,7 +180,7 @@ its dataplane up.
 | Firewalls | 2 × VM-Series on `n2-standard-16` (16 vCPU / 64 GB, needed for the licensed model), 4 NICs each, IP forwarding on |
 | Load balancers | External passthrough NLB (floating IP, all protocols and ports) and internal passthrough NLB (`10.100.3.100`, next hop for `0.0.0.0/0`), both with TCP 443 health checks against the firewalls |
 | Public IPs | 1 static external IP per firewall for management, plus **1 floating IP** (the external NLB) that serves inbound traffic, outbound traffic and the tunnel |
-| Service account | Firewall service account: read its own bootstrap buckets, write logs and metrics. No permission to change routes or addresses: failover does not need any |
+| Service account | Firewall service account: read its own bootstrap buckets, plus the read-only project roles Palo Alto Networks' Google Cloud modules give VM-Series (design note 10). No permission to change routes or addresses: failover does not need any |
 | Test workloads | 1 × Debian 12 `e2-small` per spoke, managed over Identity-Aware Proxy (IAP) TCP forwarding with OS Login. No public IP. Each runs a small web server showing its own IP |
 
 | Google Cloud NIC | PAN-OS interface | Role | Address |
@@ -222,7 +224,7 @@ nic1 is management.
 | Network | 3 VPC networks (mgmt, untrust, trust) with subnets from `10.200.0.0/16` (`branch_vpc_cidr`); the workload subnet is in the trust network |
 | Firewall | 1 × VM-Series, same image as the pair, `n2-standard-16` by default (`branch_machine_type`, empty = `machine_type`), 3 NICs, no HA, no interface swap |
 | Public IPs | 1 static external IP for management, 1 on untrust as the tunnel endpoint |
-| Service account | Its own: read **only** its own bootstrap bucket |
+| Service account | Its own: of the bootstrap buckets, **only** its own; the same read-only project roles as the pair |
 | Untrust VPC firewall rule | Admits only the floating IP. Nothing is published at the branch |
 | Test workload | 1 × `e2-small`, same web server as the pair's test servers, IAP-managed |
 
@@ -251,7 +253,7 @@ nic1 is management.
 | NAT traversal | On at both ends. The branch sits behind Google Cloud's 1:1 NAT and identifies itself by its **public** IP; the pair owns the floating IP directly (IKE ID type `ipaddr` on both) |
 | Tunnel interfaces | `tunnel.1` on all three firewalls, `169.254.100.0/30` (`tunnel_cidr`): `.1` on the pair, `.2` at the branch |
 | Routing | Static route on each end: the other site's CIDR via `tunnel.1`. The pair's workloads need no change (their default route already reaches the active firewall) |
-| Tunnel monitoring | Both ends ping the other's tunnel address every 3 s (profile `panw-tunnel-monitor`, 5 misses = down, action wait-recover). Keeps an SA up at all times and renegotiates after a failover if needed (design note 10) |
+| Tunnel monitoring | Both ends ping the other's tunnel address every 3 s (profile `panw-tunnel-monitor`, 5 misses = down, action wait-recover). Keeps an SA up at all times and renegotiates after a failover if needed (design note 14) |
 | Names | Pair: IKE gateway `branch-gw`, tunnel `to-branch`. Branch: IKE gateway `hub-gw`, tunnel `to-hub` |
 
 ### Firewall policy
@@ -266,14 +268,14 @@ nic1 is management.
 | `allow-inbound` | pair | `configure.py` | untrust → trust for the published service |
 | `allow-site-to-site` | all three | `configure.py` | trust ↔ vpn, between the two sites' CIDRs |
 | `allow-tunnel-monitor` | all three | `configure.py` | Ping between the tunnel interface addresses (vpn → vpn) |
-| `allow-ike` | all three | `configure.py` | IKE and ESP between the tunnel peer's public IP and this firewall's own IKE source, both directions (untrust → untrust; see design note 9) |
+| `allow-ike` | all three | `configure.py` | IKE and ESP between the tunnel peer's public IP and this firewall's own IKE source, both directions (untrust → untrust; see design note 13) |
 | `deny-all` | all three | bootstrap | Logged clean-up rule. Every rule above sits before it |
 
 The inbound rules are added by `configure.py` rather than the bootstrap
 because their target is a workload IP, and the workloads are built after the
 firewalls boot. Set `enable_inbound_dnat = false` to skip them, or
 `inbound_target_ip` / `inbound_service` to publish something else. Why the
-tunnel rules also come from `configure.py` is design note 7.
+tunnel rules also come from `configure.py` is design note 11.
 
 ---
 
@@ -316,13 +318,11 @@ already right.
 
 ## Design decisions
 
-The PAN-OS behaviour behind these notes (HA, content updates, IPsec, the
-policy-sync approach) was verified on PAN-OS 11.2.15 in an earlier
-deployment of this design on another cloud. The Google Cloud specifics
-(load-balancer failover, loopback health checks, egress through the floating
-IP) follow Google Cloud and Palo Alto Networks' documented patterns and
-**should be confirmed on the first deploy**: `configure.py` checks each of
-them.
+Every note was verified on a live deployment of PAN-OS 11.2.15 in Google
+Cloud (`us-central1`), including load-balancer failover, loopback health
+checks, IKE from the floating IP, inbound publishing, the tunnel end to end,
+and a failover test. Several record problems found on that first deploy, so
+they are worth knowing before you change anything.
 
 ### HA pair
 
@@ -338,6 +338,17 @@ permission to change routes or addresses, and there are no route tables to
 rewrite or addresses to move. Both backend services use
 `NEVER_PERSIST` connection tracking, so flows leave a node the moment it
 turns unhealthy.
+
+Two details found on the first deploy:
+
+- The internal NLB's forwarding rule is `TCP`, not `L3_DEFAULT` (all
+  protocols). Google Cloud refuses an `L3_DEFAULT` internal forwarding rule
+  as a route's next hop. As a next hop the internal NLB forwards every
+  protocol anyway, so ICMP, UDP and the rest still reach the firewall.
+- Each firewall's instance-group membership is its own Terraform resource,
+  rebuilt with the firewall. With the instance listed inside the group,
+  `terraform apply -replace` on a firewall left both groups empty and both
+  load balancers with no backends.
 
 **2. Passthrough means no translation, so the floating IP lives on the firewall.**
 Passthrough load balancers deliver packets with their original destination.
@@ -398,9 +409,22 @@ traffic to its own trust address, which differs per node, so those sessions
 reset and clients reconnect. New connections work as soon as the load
 balancers move.
 
+**10. The firewalls' service account needs the standard VM-Series roles.**
+Granted only log and metric write plus read access to its bootstrap bucket,
+every firewall came up on factory configuration: bootstrap never completed,
+with or without a license, and the admin account from `bootstrap.xml` was
+never created. With the project roles Palo Alto Networks' own Google Cloud
+Terraform modules give VM-Series (`viewer`, `compute.networkViewer`,
+`monitoring.viewer`, `stackdriver.accounts.viewer`,
+`stackdriver.resourceMetadata.writer`, log and metric write), all three
+bootstrapped and licensed in about 7 minutes. Every one of those roles is
+read-only or write-to-logs, so the point of note 1 stands: the firewalls
+cannot change routes or addresses. The instances depend on the role
+bindings, so they never boot before IAM has them.
+
 ### Branch site and tunnel
 
-**10. The tunnel is configured over the XML API, not in the bootstrap.**
+**11. The tunnel is configured over the XML API, not in the bootstrap.**
 When the pre-shared key is sent through the API, PAN-OS stores it encrypted.
 Using the API also means a pair that is already running gets the tunnel
 without being rebuilt. Each node of the pair gets its own copy of the
@@ -408,12 +432,12 @@ tunnel's network configuration, because HA config sync is off (note 6). The
 tunnel policy comes out identical on both nodes, so `--sync-config` has
 nothing extra to copy.
 
-**11. The pair's end of the tunnel is the floating IP.**
+**12. The pair's end of the tunnel is the floating IP.**
 The IKE gateway on each node of the pair uses `loopback.1` (the floating IP)
 as its local address and IKE ID. The branch therefore always peers with the
 same public address, and a failover needs no change at the branch.
 
-**12. NAT traversal, public IKE IDs, and a two-way IKE rule.**
+**13. NAT traversal, public IKE IDs, and a two-way IKE rule.**
 The branch sits behind Google Cloud's 1:1 NAT: it only knows its private
 untrust address, so it identifies itself by its public IP (the default ID
 would be the private address, which the pair would not accept). NAT-T is on
@@ -423,11 +447,12 @@ are checked against its security policy too. The branch's leave from its
 arrive from its **public** one, so `allow-ike` lists the peer's address and
 this firewall's own IKE source as both source and destination.
 
-**13. Both ends monitor the tunnel.**
+**14. Both ends monitor the tunnel.**
 HA2 copies the active firewall's IPsec SAs to the passive one. Their local
 address is the floating IP, which the new active firewall also owns, so they
-are expected to keep working after a failover. IKE SAs are not copied,
-though. If the inherited SAs do not carry traffic, the new active firewall's
+keep working after a failover: on the deployed stack the tunnel carried
+traffic through the new active firewall at the first check, with no
+renegotiation. IKE SAs are not copied, though. If the inherited SAs do not carry traffic, the new active firewall's
 tunnel monitor fails (about 15 s: 5 pings 3 s apart) and, with no IKE SA to
 rekey inside, it negotiates a fresh one, which the branch accepts in place
 of its stale one. With only the branch monitoring, a branch can keep
@@ -545,9 +570,12 @@ checks). `./destroy.sh` removes everything.
 
 ## Known trade-offs
 
-- **Failover waits on health checks**: about 6 seconds to detect, plus
-  however long PAN-OS takes to promote the passive node. The tunnel may take
-  longer if the inherited SAs have to be renegotiated (design note 13).
+- **Failover waits on health checks**: the load balancers moved in about 10
+  seconds and the published site answered again in about 35 seconds
+  (measured), because recovery waits on PAN-OS promoting the passive node
+  and on two failed health checks. The tunnel recovered with the data path;
+  it would take longer only if the inherited SAs had to be renegotiated
+  (design note 14).
 - **Half the pair's capacity idles**: the passive firewall passes no traffic.
 - **Two firewalls in the pair, no horizontal scaling.**
 - **Policy sync is a command, not automatic** (see design note 6). Panorama
