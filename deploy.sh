@@ -70,9 +70,11 @@ green "  password hashing self-test passed"
 ###############################################################################
 bold "==> Your deployment values (terraform.tfvars)"
 ###############################################################################
-# terraform.tfvars holds everything specific to YOUR deployment -- the Google
-# Cloud project and the license auth code(s) -- and is git-ignored, so none of
-# it is ever committed. On the first run, write a starter file and stop.
+# Everything specific to YOUR deployment stays out of the repo. The Google
+# Cloud project comes from the TF_VAR_project_id environment variable (set it
+# in your shell profile), which Terraform reads natively. The license auth
+# code(s) go in terraform.tfvars, which is git-ignored. On the first run,
+# write a starter terraform.tfvars and stop.
 if [[ ! -f $TFVARS ]]; then
   MYIP=$(curl -fsS --max-time 10 https://api.ipify.org | tr -d '[:space:]') || MYIP=""
   MGMT_CIDRS=""
@@ -81,8 +83,9 @@ if [[ ! -f $TFVARS ]]; then
 # Your deployment values. This file is git-ignored: never commit it.
 # See terraform.tfvars.example for every option.
 
-# REQUIRED: the Google Cloud project to deploy into.
-project_id = "YOUR-PROJECT-ID"
+# The Google Cloud project is NOT set here: export it instead, e.g. in
+# ~/.zshrc:   export TF_VAR_project_id="your-project-id"
+# (A project_id line here would override the environment variable.)
 
 # REQUIRED for license_type = "byol": your VM-Series auth code from the
 # Palo Alto Networks support portal. It must cover three firewalls, or set
@@ -95,14 +98,32 @@ zones              = ["us-central1-a", "us-central1-b"]
 mgmt_allowed_cidrs = [$MGMT_CIDRS]
 EOF
   yellow "  Wrote a starter $TFVARS${MYIP:+ (management locked to $MYIP/32)}."
-  yellow "  Edit it: set project_id and panos_auth_codes, then run ./deploy.sh again."
+  yellow "  Edit it: set panos_auth_codes; export TF_VAR_project_id; then run ./deploy.sh again."
   exit 1
 fi
 
-PROJECT=$(tfvar project_id "")
-[[ -n "$PROJECT" && "$PROJECT" != YOUR-PROJECT-ID ]] \
-  || die "project_id is not set in $TFVARS -- add your Google Cloud project ID and re-run"
-printf '  project_id set in %s\n' "$TFVARS"
+# The project ID comes from TF_VAR_project_id (preferred: no file in this
+# directory holds it) or, failing that, project_id in terraform.tfvars.
+# Terraform lets the file override the environment, so refuse a mismatch
+# rather than check one project and deploy into the other.
+ENV_PROJECT=${TF_VAR_project_id:-}
+FILE_PROJECT=$(tfvar project_id "")
+[[ "$FILE_PROJECT" != YOUR-PROJECT-ID ]] \
+  || die "$TFVARS still has the placeholder project_id = \"YOUR-PROJECT-ID\", which would override
+  TF_VAR_project_id. Delete that line, export TF_VAR_project_id=\"<your project ID>\", and re-run."
+if [[ -n "$ENV_PROJECT" && -n "$FILE_PROJECT" && "$ENV_PROJECT" != "$FILE_PROJECT" ]]; then
+  die "TF_VAR_project_id ($ENV_PROJECT) and project_id in $TFVARS ($FILE_PROJECT) differ.
+  Terraform would use the file. Remove the project_id line from $TFVARS to use the environment variable."
+fi
+PROJECT=${ENV_PROJECT:-$FILE_PROJECT}
+[[ -n "$PROJECT" ]] \
+  || die "No Google Cloud project set. Add  export TF_VAR_project_id=\"<your project ID>\"  to your
+  shell profile (~/.zshrc), open a new terminal, and re-run."
+if [[ -n "$ENV_PROJECT" ]]; then
+  printf '  project_id from $TF_VAR_project_id\n'
+else
+  printf '  project_id set in %s\n' "$TFVARS"
+fi
 
 ###############################################################################
 bold "==> Checking Google Cloud access"
@@ -117,7 +138,7 @@ ACCOUNT=$(gcloud config get-value account 2>/dev/null || true)
 gcloud auth application-default print-access-token >/dev/null 2>&1 \
   || die "No Application Default Credentials for Terraform. Run 'gcloud auth application-default login'."
 gcloud projects describe "$PROJECT" --format='value(projectId)' >/dev/null 2>&1 \
-  || die "$ACCOUNT cannot access project '$PROJECT'. Check project_id in $TFVARS, or 'gcloud auth login' as an account that can."
+  || die "$ACCOUNT cannot access project '$PROJECT'. Check TF_VAR_project_id, or 'gcloud auth login' as an account that can."
 printf '  account %s\n  project %s\n  region  %s\n' "$ACCOUNT" "$PROJECT" "$REGION"
 
 if [[ $VERIFY_ONLY -eq 1 ]]; then
@@ -139,7 +160,7 @@ green "  compute, storage, iam, iap, oslogin enabled"
 bold "==> Checking the VM-Series image"
 ###############################################################################
 LICENSE_TYPE=$(tfvar license_type byol)
-PANOS_VERSION=$(tfvar panos_version 11.2.15)
+PANOS_VERSION=$(tfvar panos_version 12.2.3)
 IMAGE_OVERRIDE=$(tfvar image "")
 case "$LICENSE_TYPE" in
   byol|bundle1|bundle2|bundle3) ;;
@@ -333,7 +354,8 @@ cat <<'EOT'
     http://<floating_service_ip>/
 
   Test the data path from a workload (over IAP; no public IP needed):
-    gcloud compute ssh panw-ha-workload-a --zone us-central1-a --tunnel-through-iap
+    gcloud compute ssh panw-ha-workload-a --zone us-central1-a --tunnel-through-iap \
+      --project "$(terraform output -raw project_id)"
     curl -s https://api.ipify.org     # should show the floating IP
 
   Test failover (run it again to fail back):
@@ -341,7 +363,8 @@ cat <<'EOT'
 
   Branch site (if deployed): from a pair workload, reach the branch over IPsec:
     curl -s http://<branch_workload_private_ip>/ip
-  The pre-shared key is in .secrets/ipsec_psk.
+  The tunnel is quantum-safe (DH20 + ML-KEM-768/1024 + post-quantum PPK).
+  Keys: .secrets/ipsec_psk (authentication), .secrets/ipsec_ppk (RFC 8784 PPK).
 
   After changing policy on the active firewall, copy it to the passive one:
     python3 scripts/configure.py --sync-config

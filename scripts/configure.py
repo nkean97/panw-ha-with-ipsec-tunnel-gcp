@@ -628,9 +628,25 @@ def _commit_if_needed(fw, changed):
 # ---------------------------------------------------------------------------
 
 TUNNEL_IF = "tunnel.1"
-IKE_PROFILE = "panw-ike-aes256"
-IPSEC_PROFILE = "panw-ipsec-aes256"
+IKE_PROFILE = "panw-ike-pqc"
+IPSEC_PROFILE = "panw-ipsec-pqc"
 MONITOR_PROFILE = "panw-tunnel-monitor"
+PPK_ID = "ppk-1"
+
+# Quantum-safe key exchange (PAN-OS 12.1+ for the NIST ML-KEM names; 11.2
+# offers only pre-standard Kyber). Every key the tunnel uses depends on
+# three independent secrets, so recorded traffic stays safe unless ALL of
+# them are broken ("harvest now, decrypt later"):
+#   1. classical ECDH group 20 (P-384) in IKE_SA_INIT,
+#   2. RFC 9242 / RFC 9370 additional key exchanges, carried in
+#      IKE_INTERMEDIATE messages: ML-KEM-768 then ML-KEM-1024 (FIPS 203),
+#   3. an RFC 8784 post-quantum pre-shared key (PPK), mandatory, mixed into
+#      the key derivation and never sent on the wire.
+# Child SAs (and every rekey) get PFS from group 20 plus ML-KEM-768.
+# AES-256-GCM is used throughout: 256-bit symmetric keys hold up against
+# Grover's algorithm.
+IKE_AKE_ROUNDS = (["ml-kem-768"], ["ml-kem-1024"])  # IKE: a preference list per round
+IPSEC_AKE_ROUNDS = ("ml-kem-768",)                 # IPsec: one algorithm per round
 VR = DEVICE + "/network/virtual-router/entry[@name='default']"
 VSYS = DEVICE + "/vsys/entry[@name='vsys1']"
 
@@ -641,7 +657,12 @@ TUNNEL_NAMES = {"hub": ("branch-gw", "to-branch"), "branch": ("hub-gw", "to-hub"
 def _tunnel_config(side, vpn):
     """(parent xpath, element) pairs for one end of the tunnel, in apply order.
 
-    Route-based IKEv2 with NAT-T on.
+    Route-based IKEv2 with NAT-T on, quantum-safe (see IKE_AKE_ROUNDS above):
+    hybrid DH20 + ML-KEM key exchange, a mandatory post-quantum pre-shared
+    key, and IKEv2 fragmentation, without which the ML-KEM messages (larger
+    than one 1500-byte packet) cannot pass and PAN-OS refuses PQ KEM at commit.
+    block-vulnerable-cipher makes the commit fail if a KEM PAN-OS considers
+    weak ever lands in the IKE crypto profile.
 
     The pair's end is the floating IP itself. The external passthrough NLB
     does not translate, so both nodes carry the floating IP on loopback.1 and
@@ -696,17 +717,28 @@ def _tunnel_config(side, vpn):
          "<action>wait-recover</action></entry>" % MONITOR_PROFILE),
     ]
 
+    # RFC 9370 rounds: IKE takes a preference-ordered list per round, IPsec
+    # exactly one algorithm per round.
+    ike_ake = "".join("<ake-%d>%s</ake-%d>" % (i, _members(algs), i)
+                      for i, algs in enumerate(IKE_AKE_ROUNDS, 1))
+    ipsec_ake = "".join("<ake-%d>%s</ake-%d>" % (i, alg, i)
+                        for i, alg in enumerate(IPSEC_AKE_ROUNDS, 1))
+
     return profile + [
+        # AES-GCM is an AEAD cipher: it carries its own integrity, hence
+        # hash non-auth / authentication none.
         (DEVICE + "/network/ike/crypto-profiles/ike-crypto-profiles",
-         "<entry name='%s'><hash><member>sha256</member></hash>"
-         "<dh-group><member>group14</member></dh-group>"
-         "<encryption><member>aes-256-cbc</member></encryption>"
-         "<lifetime><hours>8</hours></lifetime></entry>" % IKE_PROFILE),
+         "<entry name='%s'><hash><member>non-auth</member></hash>"
+         "<dh-group><member>group20</member></dh-group>"
+         "<encryption><member>aes-256-gcm</member></encryption>"
+         "<lifetime><hours>8</hours></lifetime>"
+         "<ake><enabled>yes</enabled>%s</ake></entry>" % (IKE_PROFILE, ike_ake)),
         (DEVICE + "/network/ike/crypto-profiles/ipsec-crypto-profiles",
-         "<entry name='%s'><esp><encryption><member>aes-256-cbc</member></encryption>"
-         "<authentication><member>sha256</member></authentication></esp>"
-         "<dh-group>group14</dh-group><lifetime><hours>1</hours></lifetime></entry>"
-         % IPSEC_PROFILE),
+         "<entry name='%s'><esp><encryption><member>aes-256-gcm</member></encryption>"
+         "<authentication><member>none</member></authentication></esp>"
+         "<dh-group>group20</dh-group><ake>%s</ake>"
+         "<lifetime><hours>1</hours></lifetime></entry>"
+         % (IPSEC_PROFILE, ipsec_ake)),
         (DEVICE + "/network/interface/tunnel/units",
          "<entry name='%s'><ip><entry name='%s'/></ip>"
          "<interface-management-profile>mgmt-ping</interface-management-profile>"
@@ -716,13 +748,19 @@ def _tunnel_config(side, vpn):
          "<entry name='%s'>"
          "<authentication><pre-shared-key><key>%s</key></pre-shared-key></authentication>"
          "<protocol><ikev2><ike-crypto-profile>%s</ike-crypto-profile>"
-         "<dpd><enable>yes</enable></dpd></ikev2><version>ikev2</version></protocol>"
+         "<dpd><enable>yes</enable></dpd>"
+         "<ikev2-fragment><enable>yes</enable></ikev2-fragment>"
+         "<pq-kem><enable>yes</enable><block-vulnerable-cipher>yes</block-vulnerable-cipher></pq-kem>"
+         "<pq-ppk><enabled>yes</enabled><negotiation-mode>mandatory</negotiation-mode>"
+         "<keys><entry name='%s'><key>%s</key><enabled>yes</enabled></entry></keys></pq-ppk>"
+         "</ikev2><version>ikev2</version></protocol>"
          "<protocol-common><nat-traversal><enable>yes</enable></nat-traversal></protocol-common>"
          "%s"
          "<peer-address><ip>%s</ip></peer-address>"
          "<local-id><type>ipaddr</type><id>%s</id></local-id>"
          "<peer-id><type>ipaddr</type><id>%s</id></peer-id></entry>"
-         % (gw, vpn["psk"], IKE_PROFILE, local_address, peer_pub, local_pub, peer_pub)),
+         % (gw, vpn["psk"], IKE_PROFILE, PPK_ID, vpn["ppk"], local_address,
+            peer_pub, local_pub, peer_pub)),
         (DEVICE + "/network/tunnel/ipsec",
          "<entry name='%s'><auto-key><ike-gateway><entry name='%s'/></ike-gateway>"
          "<ipsec-crypto-profile>%s</ipsec-crypto-profile></auto-key>"
@@ -785,9 +823,10 @@ TUNNEL_RULES = ("allow-site-to-site", "allow-tunnel-monitor", "allow-ike")
 def ensure_tunnel(fw, side, vpn):
     """Apply one end of the tunnel to the candidate config. Returns True if changed.
 
-    The pre-shared key is compared only on creation (the running copy is
-    encrypted), so changing ipsec_psk later means deleting the IKE gateways
-    first, or editing the key on every firewall by hand.
+    The pre-shared key and the post-quantum PPK are compared only on creation
+    (the running copies are encrypted), so changing ipsec_psk or ipsec_ppk
+    later means deleting the IKE gateways first, or editing the key on every
+    firewall by hand.
     """
     changed = False
     for parent, element in _tunnel_config(side, vpn):
@@ -1104,6 +1143,60 @@ def _ipsec_sa_up(fw, tunnel):
     return any(tunnel in "".join(e.itertext()) for e in root.iter("entry"))
 
 
+def _sa_words(root):
+    """Every tag and text in an op response, upper-cased, '_' -> '-'.
+
+    The CLI prints the negotiated algorithms as one string (IKE SA:
+    PSK/DH20+PPK/AES256-GCM16/COMBINED/ML-KEM-768/ML-KEM-1024/...); the XML
+    API may split them across fields (<ppk>yes</ppk>), so search all of it.
+    A tag counts only when its value is not a negative, so <ppk>no</ppk>
+    does not pass for a PPK.
+    """
+    words = []
+    for e in root.iter():
+        text = (e.text or "").strip()
+        words.append(text)
+        if text.lower() not in ("", "no", "none", "false", "disabled", "0", "n/a"):
+            words.append(e.tag)
+    return " ".join(words).upper().replace("_", "-")
+
+
+def _quantum_safe_gaps(fw, side):
+    """What the live SAs on `fw` lack to be quantum-safe; empty if nothing.
+
+    Proves the tunnel NEGOTIATED the post-quantum pieces, not merely that
+    they are configured: the IKE SA must show the PPK and every ML-KEM
+    round, the IPsec SA the ML-KEM PFS round.
+    """
+    gw, tunnel = TUNNEL_NAMES[side]
+    ike = _sa_words(fw.op("<show><vpn><ike-sa><gateway>%s</gateway></ike-sa></vpn></show>" % gw))
+    ipsec = _sa_words(fw.op("<show><vpn><ipsec-sa><tunnel>%s</tunnel></ipsec-sa></vpn></show>"
+                            % tunnel))
+    gaps = []
+    if "PPK" not in ike:
+        gaps.append("IKE SA: no post-quantum pre-shared key (RFC 8784)")
+    for algs in IKE_AKE_ROUNDS:
+        if not any(a.upper() in ike for a in algs):
+            gaps.append("IKE SA: no %s additional key exchange (RFC 9370)" % "/".join(algs))
+    for alg in IPSEC_AKE_ROUNDS:
+        if alg.upper() not in ipsec:
+            gaps.append("IPsec SA: no %s in PFS (RFC 9370)" % alg)
+    return gaps
+
+
+def verify_quantum_safe(fw, side):
+    gaps = _quantum_safe_gaps(fw, side)
+    if gaps:
+        for gap in gaps:
+            fail("%s: %s" % (fw.name, gap))
+        info("Compare with: show vpn ike-sa gateway %s / show vpn ipsec-sa tunnel %s"
+             % TUNNEL_NAMES[side])
+        return False
+    ok("%s: quantum-safe: DH20 + ML-KEM-768 + ML-KEM-1024 + PPK (IKE), "
+       "DH20 + ML-KEM-768 PFS (IPsec)" % fw.name)
+    return True
+
+
 def verify_tunnel(pair, branch, inputs, timeout=120):
     step("IPsec tunnel")
     hub_tunnel = TUNNEL_NAMES["hub"][1]
@@ -1127,19 +1220,22 @@ def verify_tunnel(pair, branch, inputs, timeout=120):
              "system log (subtype ike) on both ends." % (branch.name, tunnel, timeout))
         return False
     ok("%s: IPsec SA for %s is up" % (branch.name, tunnel))
+    quantum_safe = verify_quantum_safe(branch, "branch")
 
     active = next((fw for fw in pair if fw.ha_state().get("local_state") == "active"), None)
     if active:
         hub_up = _ipsec_sa_up(active, hub_tunnel)
         (ok if hub_up else warn)("%s (active): IPsec SA for %s %s"
                                  % (active.name, hub_tunnel, "is up" if hub_up else "not found"))
+        if hub_up:
+            quantum_safe = verify_quantum_safe(active, "hub") and quantum_safe
 
     # End to end: the branch workload fetches a pair workload's test page.
     src = inputs["branch"].get("workload")
     targets = [w["ip"] for w in inputs.get("workloads") or []]
     if not src or not targets:
         info("No test workloads; skipping the end-to-end check.")
-        return True
+        return quantum_safe
     # Retried: straight after an HA failover the inherited SAs may not carry
     # traffic until a tunnel monitor has failed and renegotiated.
     started = time.time()
@@ -1150,7 +1246,7 @@ def verify_tunnel(pair, branch, inputs, timeout=120):
             # Usually the workload is still booting, or this account lacks
             # IAP / OS Login access to it.
             warn("Could not run the end-to-end check over IAP SSH; re-run --verify-only shortly.")
-            return True
+            return quantum_safe
         if got == targets[0] or time.time() >= deadline:
             break
         print("  %s waiting for traffic over the tunnel... %ds"
@@ -1160,7 +1256,7 @@ def verify_tunnel(pair, branch, inputs, timeout=120):
         ok("Branch workload -> http://%s/ over the tunnel answered from %s%s"
            % (targets[0], got, "" if time.time() - started < 15
               else " (after ~%ds)" % (time.time() - started)))
-        return True
+        return quantum_safe
     fail("Branch workload -> http://%s/ over the tunnel: %s"
          % (targets[0], "got %r" % got if got else "no answer"))
     return False

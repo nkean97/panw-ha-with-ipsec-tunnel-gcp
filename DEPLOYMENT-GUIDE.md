@@ -27,10 +27,10 @@ by an encrypted tunnel:
    published on a public IP address.
 2. **The branch site: a third firewall** in its own networks, with one test
    server behind it.
-3. **An IPsec tunnel** between the branch firewall and the main site, so the
-   test servers at each site can reach each other privately.
+3. **A quantum-safe IPsec tunnel** between the branch firewall and the main
+   site, so the test servers at each site can reach each other privately.
 
-All three run PAN-OS 11.2.15, license themselves, and install the latest
+All three run PAN-OS 12.2.3, license themselves, and install the latest
 threat protection updates.
 
 You will then deliberately take down the active firewall at the main site
@@ -177,6 +177,15 @@ FW-B. FW-B already holds a copy of the tunnel's keys (copied over HA2), and
 because both firewalls own the floating IP, those keys normally keep
 working. If they don't, both ends check the tunnel every 3 seconds, and the
 new active firewall builds a fresh one on its own.
+
+The tunnel is also **quantum-safe**. Someone could record encrypted traffic
+today and hope to decrypt it years from now with a quantum computer. To
+stop that, the two firewalls build the tunnel's keys from three separate
+ingredients: a classical key exchange, two post-quantum ML-KEM key
+exchanges (the NIST standard), and an extra secret key that both firewalls
+already know and never send across the internet (the *post-quantum
+pre-shared key*). An attacker would have to break all three. This is why
+the firewalls run PAN-OS 12.2.3: older releases lack these options.
 
 Every test server runs a small web page showing its own private IP address,
 so you can always tell which server answered and over which path.
@@ -411,11 +420,11 @@ Palo Alto Networks publishes the firewall images in a public Google Cloud
 project called `paloaltonetworksgcp-public`:
 
 ```bash
-gcloud compute images describe vmseries-flex-byol-11215 \
+gcloud compute images describe vmseries-flex-byol-1223 \
   --project paloaltonetworksgcp-public --format='value(name,status)'
 ```
 
-**Success:** `vmseries-flex-byol-11215    READY`. An error here is covered in
+**Success:** `vmseries-flex-byol-1223    READY`. An error here is covered in
 [Part 10](#problem-no-vm-series-image-or-trustedimageprojects-violated).
 
 ---
@@ -446,10 +455,10 @@ the build needs, which is free):
 | Stage | What it means | Good output |
 |---|---|---|
 | Checking prerequisites | Your tools are present; the password-hashing code passes its self-test | `password hashing self-test passed` |
-| Your deployment values | `terraform.tfvars` exists and has your project ID. On the first run it writes a starter file and **stops** | `project_id set in terraform.tfvars` |
+| Your deployment values | `terraform.tfvars` exists, and your project ID is set in `TF_VAR_project_id`. On the first run it writes a starter file and **stops** | `project_id from $TF_VAR_project_id` |
 | Checking Google Cloud access | gcloud is logged in, ADC exists, the project is reachable | your account, `project YOUR-PROJECT-ID`, `region us-central1` |
 | Enabling the Google Cloud APIs | Compute Engine, Cloud Storage, IAM, IAP and OS Login are switched on | `compute, storage, iam, iap, oslogin enabled` |
-| Checking the VM-Series image | The PAN-OS 11.2.15 image exists and you can see it | `image vmseries-flex-byol-11215 (license_type=byol)` |
+| Checking the VM-Series image | The PAN-OS 12.2.3 image exists and you can see it | `image vmseries-flex-byol-1223 (license_type=byol)` |
 | Checking the regional vCPU quota | Your project may run enough compute | `vCPU quota is sufficient` |
 | Checking terraform.tfvars | Your license code is set | `using terraform.tfvars` |
 | terraform init / validate | Downloads providers, checks the code | `Success! The configuration is valid.` |
@@ -469,12 +478,12 @@ starter `terraform.tfvars`:
 ```
 ==> Your deployment values (terraform.tfvars)
   Wrote a starter terraform.tfvars (management locked to <your IP>/32).
-  Edit it: set project_id and panos_auth_codes, then run ./deploy.sh again.
+  Edit it: set panos_auth_codes; export TF_VAR_project_id; then run ./deploy.sh again.
 ```
 
 Fill in your values (3.1) and run it again. Until you do, it stops with
-`project_id is not set in terraform.tfvars` or `panos_auth_codes is not set
-in terraform.tfvars`.
+`No Google Cloud project set` or `panos_auth_codes is not set in
+terraform.tfvars`.
 
 When it gets all the way through, it ends with
 `Plan written to ./tfplan. Apply with: terraform apply tfplan` and nothing
@@ -485,9 +494,10 @@ with the branch site); what matters is **`0 to destroy`** and no red
 ## 3.1 — Your deployment values (required)
 
 Nothing specific to you is stored in this project's code. Your **Google
-Cloud project ID** and your **license auth code(s)** go only in
+Cloud project ID** lives in an environment variable in your shell profile,
+outside this folder. Your **license auth code(s)** go only in
 `terraform.tfvars`, which is git-ignored: it never leaves your machine and is
-never committed or pushed. Do not put them in any other file.
+never committed or pushed. Do not put either in any other file.
 
 Open your settings file:
 
@@ -495,11 +505,17 @@ Open your settings file:
 open -e terraform.tfvars
 ```
 
-**1. Your project ID (required).** Replace the placeholder:
+**1. Your project ID (required).** Add it to your shell profile, then open a
+new terminal window so it takes effect:
 
-```hcl
-project_id = "YOUR-PROJECT-ID"
+```bash
+echo 'export TF_VAR_project_id="YOUR-PROJECT-ID"' >> ~/.zshrc
 ```
+
+Terraform reads `TF_VAR_project_id` as its `project_id` setting. Check it
+with `echo $TF_VAR_project_id`. Leave `project_id` **out** of
+`terraform.tfvars`: a value there would override the environment variable,
+and `deploy.sh` stops if the two disagree.
 
 **2. Your license auth code(s) (required for BYOL).** Each firewall licenses
 itself with Palo Alto the first time it starts, using an **auth code** from
@@ -521,9 +537,9 @@ the Palo Alto Customer Support Portal. Choose one of these:
 a reminder about the seat count.
 
 Everything else in `terraform.tfvars` is optional; `terraform.tfvars.example`
-lists every setting with its default. The admin password, SSH key and IPsec
-pre-shared key are generated for you into `.secrets/`, which is git-ignored
-too.
+lists every setting with its default. The admin password, SSH key, IPsec
+pre-shared key and post-quantum pre-shared key are generated for you into
+`.secrets/`, which is git-ignored too.
 
 > **The firewall size must match the license.** The firewalls are
 > `n2-standard-16` (16 vCPUs, 64 GB memory), sized for the VM-700 model. The
@@ -819,6 +835,10 @@ standalone firewall. Two pages are worth a look:
 
 - **Network → IPSec Tunnels:** `to-hub`, with green status icons. On FW-A
   the same page shows `to-branch`.
+- **Quantum-safe keys (optional, CLI):** `show vpn ike-sa gateway hub-gw`
+  lists the algorithms in use. Look for `DH20+PPK` and
+  `ML-KEM-768/ML-KEM-1024`. `show vpn ipsec-sa tunnel to-hub` shows
+  `DH20/ML-KEM-768`.
 - **Device → Dynamic Updates:** the Applications and Threats, Antivirus and
   WildFire versions marked **Currently Installed**, and a **Schedule** on
   each.
@@ -871,7 +891,7 @@ This changes no configuration; run it as often as you like. Check:
 | 3 | Each firewall's routes use the right gateways | Firewall next hops | All `[ ok ]` (`10.100.2.1` on untrust, `10.100.3.1` on trust, for both firewalls) |
 | 4 | The load balancers send traffic to the active firewall only | Load balancer health | Both `[ ok ]`: the active firewall `HEALTHY`, the passive one `UNHEALTHY` |
 | 5 | The web page answers | Published web server | `answered from 10.100.20.10` |
-| 6 | The tunnel is up and carries traffic | IPsec tunnel | `IPsec SA for to-hub is up`, and `answered from 10.100.20.10` |
+| 6 | The tunnel is up, quantum-safe, and carries traffic | IPsec tunnel | `IPsec SA for to-hub is up`, `quantum-safe: DH20 + ML-KEM-768 + ML-KEM-1024 + PPK` for the branch and the active firewall, and `answered from 10.100.20.10` |
 
 **All six must pass before Part 8.** If one doesn't, find it in
 [Part 10](#part-10--troubleshooting).
@@ -1320,8 +1340,8 @@ still restores the suspended firewall.
 ## Problem: `cannot access project 'YOUR-PROJECT-ID'`
 
 The logged-in account can't see the project. Check `gcloud config get-value
-account` is the account you expect, and `project_id` in `terraform.tfvars`
-is right. If you have several Google accounts, `gcloud auth login` again with
+account` is the account you expect, and `echo $TF_VAR_project_id` shows
+the right project. If you have several Google accounts, `gcloud auth login` again with
 the right one.
 
 ## Problem: `API has not been used in project … or it is disabled`
@@ -1367,7 +1387,7 @@ Then re-run `./deploy.sh`; Terraform reuses what it already built.
 
 ## Problem: `No VM-Series image` or `trustedImageProjects` violated
 
-- **`No VM-Series image 'vmseries-flex-byol-11215' in paloaltonetworksgcp-public`**
+- **`No VM-Series image 'vmseries-flex-byol-1223' in paloaltonetworksgcp-public`**
   from `deploy.sh`: the release name is wrong, or you can't read the public
   image project. List what's available:
   ```bash
@@ -1393,7 +1413,7 @@ your administrators for an exception for this project.
 would boot but never pass traffic. Add it as described in
 [3.1](#31--license-codes).
 
-## Problem: `There is a peering operation in progress` (or another transient API error)
+## Problem: `There is a peering operation in progress`, `There is a route operation in progress` (or another transient API error)
 
 Google Cloud allows only one peering change at a time on a network, and some
 operations briefly report a resource as "not ready". The code orders the
@@ -1707,6 +1727,15 @@ requires two-step verification for OS Login, `gcloud` prompts for it.
    below `deny-all`. The branch's own IKE packets leave from its private
    untrust address (`10.200.1.x`), so the rule must list that subnet too.
    Re-run `python3 scripts/configure.py`.
+6. **A commit error during the tunnel step** that mentions `pq-kem`,
+   `pq-ppk`, `ake` or `ml-kem`: the firewall's PAN-OS is too old for the
+   quantum-safe settings. Check `show system info` for 12.2.3 or later.
+7. **`--verify-only` says the tunnel is up but not quantum-safe** (for
+   example `no post-quantum pre-shared key`): the SA was negotiated without
+   the post-quantum parts. Both ends must have the same PPK, which comes
+   from `.secrets/ipsec_ppk`. Re-run `python3 scripts/configure.py` to
+   reapply both ends, then compare with `show vpn ike-sa gateway hub-gw` on
+   the branch.
 
 ## Problem: the tunnel is up but test servers can't reach each other
 
@@ -1732,6 +1761,39 @@ requires two-step verification for OS Login, `gcloud` prompts for it.
    deploy, for Antivirus) the server offered no releases in the minutes
    after licensing. `configure.py` retries both for 10 minutes. Re-run
    `python3 scripts/configure.py`; it skips anything already installed.
+
+## Problem: one firewall has no license (`NO LICENSES INSTALLED`)
+
+`configure.py` warns `NO LICENSES INSTALLED` for one firewall, and its
+system log (**Monitor → System**) shows `Failed to install license using
+authcode`. When the others licensed with the same code, the code has run
+out of seats (each firewall takes one 16-vCPU seat, so the main site plus
+the branch need **48 vCPUs**). Free seats by deactivating old serial numbers
+in the Palo Alto support portal, or use another code. You don't need to
+rebuild the firewall: put the code in `terraform.tfvars` (`panos_auth_codes`,
+or `branch_auth_codes` for the branch), then license it in place from its
+CLI (SSH as `admin` with `.secrets/panw-ha-key.pem`):
+
+```
+request license fetch auth-code <YOUR-AUTH-CODE>
+```
+
+Then run `python3 scripts/configure.py` again to install its threat updates
+and re-check everything. If it is the passive firewall, traffic is not
+affected.
+
+## Problem: Terraform errors about the lock file, checksums or plugins
+
+Errors such as `failed to read dependency lock file`, `the cached package
+… does not match any of the checksums` or `Failed to read any lines from
+plugin's stdout` usually mean the project sits in a cloud-synced folder
+(Google Drive, iCloud Drive, OneDrive, Dropbox). The sync client rewrites
+or offloads Terraform's files while it works, and the same can happen to
+`terraform.tfstate` mid-deploy, which would leave resources Terraform no
+longer tracks. Copy the project to a normal local folder (for example
+`~/panw-deploy`), together with `terraform.tfvars`, and run `./deploy.sh`
+there. `terraform.tfstate` and `.secrets/` then live in that folder, so run
+`./destroy.sh` from it too.
 
 ## Problem: `terraform apply` failed partway through
 
@@ -1836,7 +1898,8 @@ can be used again.
 
 ### What stays on your Mac
 
-`.secrets/` (password, SSH key and IPsec pre-shared key). Delete it when
+`.secrets/` (password, SSH key, IPsec pre-shared key and post-quantum
+pre-shared key). Delete it when
 you're sure you're done: `rm -rf .secrets`
 
 ---
@@ -1864,6 +1927,7 @@ terraform output workload_instances              # main-site test servers and th
 terraform output branch_workload_private_ip      # branch test server (reach it over the tunnel)
 cat .secrets/admin_password                      # pandmin password (all three firewalls)
 cat .secrets/ipsec_psk                           # IPsec pre-shared key
+cat .secrets/ipsec_ppk                           # post-quantum pre-shared key (RFC 8784)
 
 gcloud compute ssh panw-ha-workload-a --zone us-central1-a --tunnel-through-iap        # shell on test server A
 gcloud compute ssh panw-ha-workload-b --zone us-central1-b --tunnel-through-iap        # shell on test server B

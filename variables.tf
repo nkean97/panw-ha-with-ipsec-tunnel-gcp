@@ -3,7 +3,7 @@
 ###############################################################################
 
 variable "project_id" {
-  description = "Google Cloud project ID to deploy into. Required: set it in terraform.tfvars."
+  description = "Google Cloud project ID to deploy into. Required: export TF_VAR_project_id in your shell (keeps it out of every file here), or set it in the git-ignored terraform.tfvars."
   type        = string
 
   validation {
@@ -171,9 +171,20 @@ variable "panos_auth_codes" {
 }
 
 variable "panos_version" {
-  description = "PAN-OS release of the VM-Series image, e.g. 11.2.15 -> image vmseries-flex-<license_type>-11215."
+  description = <<-EOT
+    PAN-OS release of the VM-Series image, e.g. 12.2.3 -> image
+    vmseries-flex-<license_type>-1223. The quantum-safe IPsec tunnel needs
+    12.2.3 or later: ML-KEM (FIPS 203) first appears in 12.1, and Palo Alto
+    requires 12.2.3+ for the PQ KEM / PQ PPK gateway options this build sets.
+  EOT
   type        = string
-  default     = "11.2.15"
+  default     = "12.2.3"
+
+  validation {
+    # 12.2.3+, 12.3+ ... or 13+ (a trailing -hN hotfix suffix is fine).
+    condition     = can(regex("^(12\\.2\\.([3-9]|[1-9][0-9])|12\\.([3-9]|[1-9][0-9])\\.[0-9]+|(1[3-9]|[2-9][0-9])\\.[0-9]+\\.[0-9]+)", var.panos_version))
+    error_message = "panos_version must be 12.2.3 or later: the quantum-safe IPsec tunnel (ML-KEM + PPK) is not available on older releases."
+  }
 }
 
 variable "panos_config_version" {
@@ -183,7 +194,7 @@ variable "panos_config_version" {
     config on load. Keep in sync with panos_version.
   EOT
   type        = string
-  default     = "11.2.0"
+  default     = "12.2.0"
 }
 
 variable "image" {
@@ -364,6 +375,23 @@ variable "ipsec_psk" {
   validation {
     condition     = can(regex("^[A-Za-z0-9]*$", var.ipsec_psk))
     error_message = "ipsec_psk may contain only letters and digits."
+  }
+}
+
+variable "ipsec_ppk" {
+  description = <<-EOT
+    RFC 8784 post-quantum pre-shared key (PPK) for the branch tunnel, mixed
+    into the IKEv2 keys alongside the ML-KEM exchanges. Leave empty to
+    generate a 256-bit one into ./.secrets/ipsec_ppk. If set: 64-128 hex
+    characters (256-512 bits), identical on every firewall.
+  EOT
+  type        = string
+  default     = ""
+  sensitive   = true
+
+  validation {
+    condition     = var.ipsec_ppk == "" || can(regex("^[0-9A-Fa-f]{64,128}$", var.ipsec_ppk))
+    error_message = "ipsec_ppk must be empty (generate one) or 64-128 hex characters."
   }
 }
 
