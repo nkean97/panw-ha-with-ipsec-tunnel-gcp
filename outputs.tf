@@ -148,6 +148,7 @@ output "configure_inputs" {
     } : null
     vpn = var.deploy_branch ? {
       psk              = local.effective_ipsec_psk
+      ppk              = local.effective_ipsec_ppk
       hub_public_ip    = google_compute_address.floating.address
       branch_public_ip = google_compute_address.branch_public["untrust"].address
       hub_cidr         = var.vpc_cidr
@@ -190,4 +191,9 @@ output "branch_workload_private_ip" {
 output "ipsec_psk_file" {
   description = "Local file containing the IKE pre-shared key (mode 0600)."
   value       = var.deploy_branch ? local_sensitive_file.ipsec_psk[0].filename : null
+}
+
+output "ipsec_ppk_file" {
+  description = "Local file containing the post-quantum pre-shared key, RFC 8784 PPK (mode 0600)."
+  value       = var.deploy_branch ? local_sensitive_file.ipsec_ppk[0].filename : null
 }

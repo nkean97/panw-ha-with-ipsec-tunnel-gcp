@@ -53,6 +53,7 @@ locals {
   branch_auth_codes       = trimspace(var.branch_auth_codes) != "" ? var.branch_auth_codes : var.panos_auth_codes
   branch_write_authcodes  = var.deploy_branch && var.license_type == "byol" && nonsensitive(trimspace(local.branch_auth_codes) != "")
   effective_ipsec_psk     = var.ipsec_psk != "" ? var.ipsec_psk : random_password.ipsec_psk.result
+  effective_ipsec_ppk     = var.ipsec_ppk != "" ? var.ipsec_ppk : random_id.ipsec_ppk.hex
   branch_workload_enabled = var.deploy_branch && var.deploy_test_workloads ? 1 : 0
 }
 
@@ -87,6 +88,28 @@ resource "local_sensitive_file" "ipsec_psk" {
 
   filename        = "${path.module}/.secrets/ipsec_psk"
   content         = local.effective_ipsec_psk
+  file_permission = "0600"
+}
+
+###############################################################################
+# Post-quantum pre-shared key (RFC 8784 PPK)
+#
+# Mixed into the IKEv2 key derivation on top of the DH20 + ML-KEM exchanges
+# and never sent on the wire, so recorded traffic cannot be decrypted later
+# by a quantum computer even if every public-key exchange were broken.
+# 32 random bytes = 64 hex characters (256 bits), the strength Palo Alto
+# recommends. Separate from the PSK above, which only authenticates.
+###############################################################################
+
+resource "random_id" "ipsec_ppk" {
+  byte_length = 32
+}
+
+resource "local_sensitive_file" "ipsec_ppk" {
+  count = local.branch_enabled
+
+  filename        = "${path.module}/.secrets/ipsec_ppk"
+  content         = local.effective_ipsec_ppk
   file_permission = "0600"
 }
 

@@ -2,15 +2,18 @@
 # Copy to terraform.tfvars and edit. deploy.sh writes a minimal one for you on
 # first run if this file has not been copied, then stops so you can fill it in.
 #
-# terraform.tfvars is git-ignored. Your project ID, license auth codes and any
-# other deployment-specific values belong there, and never in a committed file.
+# terraform.tfvars is git-ignored. Your license auth codes and any other
+# deployment-specific values belong there, and never in a committed file.
 #
 # REQUIRED -- the deployment will not run without these:
-#   project_id         your Google Cloud project ID
+#   TF_VAR_project_id  your Google Cloud project ID, as an ENVIRONMENT
+#                      VARIABLE, e.g. in ~/.zshrc:
+#                        export TF_VAR_project_id="your-project-id"
+#                      (Do not also set project_id here: the file would
+#                      override the environment variable.)
 #   panos_auth_codes   your VM-Series auth code (when license_type = "byol")
 ###############################################################################
 
-project_id  = "YOUR-PROJECT-ID"
 region      = "us-central1"
 zones       = ["us-central1-a", "us-central1-b"]
 name_prefix = "panw-ha"
@@ -47,16 +50,17 @@ panos_auth_codes = "YOUR-AUTH-CODE"
 # Image and sizing
 # ---------------------------------------------------------------------------
 # Keep panos_config_version aligned with the major.minor of panos_version, or
-# PAN-OS will reject bootstrap.xml on load.
-panos_version        = "11.2.15"
-panos_config_version = "11.2.0"
+# PAN-OS will reject bootstrap.xml on load. 12.2.3 is the minimum: the
+# quantum-safe IPsec tunnel (ML-KEM + post-quantum PPK) needs it.
+panos_version        = "12.2.3"
+panos_config_version = "12.2.0"
 # Must be at least as large as the VM-Series model the auth code licenses, or
 # PAN-OS refuses the license and never finishes booting.
 machine_type   = "n2-standard-16"
 boot_disk_size = 60
 
 # Pin an exact image instead of the license_type/panos_version lookup:
-# image = "projects/paloaltonetworksgcp-public/global/images/vmseries-flex-byol-11215"
+# image = "projects/paloaltonetworksgcp-public/global/images/vmseries-flex-byol-1223"
 
 # ---------------------------------------------------------------------------
 # PAN-OS admin
@@ -104,6 +108,7 @@ branch_vpc_cidr = "10.200.0.0/16" # must not overlap vpc_cidr
 # cover three instances.
 # branch_auth_codes = "YOUR-BRANCH-AUTH-CODE"
 # ipsec_psk = ""                  # empty = generated into ./.secrets/ipsec_psk
+# ipsec_ppk = ""                  # post-quantum PPK; empty = generated into ./.secrets/ipsec_ppk
 
 labels = {
   owner       = "network-security"

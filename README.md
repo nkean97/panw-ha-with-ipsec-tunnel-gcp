@@ -21,11 +21,15 @@ firewalls** in a Google Cloud project of your choice (region `us-central1` by de
    public IP** that always reaches whichever firewall is active.
 2. **A branch site with a standalone firewall**, licensed at first boot from
    its own bootstrap package, with a test server behind it.
-3. **An IPsec tunnel** from the branch firewall to the pair's floating IP,
-   joining the two sites. Because the pair's end of the tunnel is the
-   floating IP, the tunnel follows the active firewall through a failover.
+3. **A quantum-safe IPsec tunnel** from the branch firewall to the pair's
+   floating IP, joining the two sites. Because the pair's end of the tunnel
+   is the floating IP, the tunnel follows the active firewall through a
+   failover. Its keys combine classical ECDH with two NIST ML-KEM key
+   exchanges and a post-quantum pre-shared key, so traffic recorded today
+   cannot be decrypted by a future quantum computer (design note 15).
 
-All three firewalls run PAN-OS 11.2.15, and each is updated to the latest
+All three firewalls run PAN-OS 12.2.3 (the first release with every
+post-quantum option the tunnel uses), and each is updated to the latest
 Applications and Threats, Antivirus and WildFire content, with recurring
 updates scheduled.
 
@@ -48,7 +52,7 @@ tunnel work, and why it is designed the way it is.
                ┌──────────────────────────┴──────────────────────────┐
      branch untrust public IP                               floating IP (external NLB)
                │                                     (always reaches the ACTIVE firewall)
-               │◄════════════ IPsec tunnel (IKEv2, NAT-T) ══════════►│
+               │◄═════════ IPsec tunnel (IKEv2, NAT-T, PQC) ════════►│
                │                                                     │
  ┌─────────────┴─────────────┐   ┌───────────────────────────────────┴───────────────┐
  │ BRANCH SITE 10.200.0.0/16 │   │ SECURITY SITE 10.100.0.0/16                       │
@@ -66,7 +70,7 @@ tunnel work, and why it is designed the way it is.
 |---|---|---|
 | **Security site (HA pair)** | FW-A and FW-B, active/passive across two zones, behind an external and an internal passthrough Network Load Balancer, with a test server in each of two spoke VPCs | Failover with a public IP that does not change: both load balancers stop sending to the failed firewall and start sending to the new active one, with no API calls |
 | **Branch site** | One standalone VM-Series and one test server | A third firewall, licensed at first boot from its own bootstrap package |
-| **IPsec tunnel** | Route-based IKEv2 tunnel from the branch firewall to the floating IP | Site-to-site traffic between the two sites. The tunnel stays pointed at the floating IP when the pair fails over |
+| **IPsec tunnel** | Route-based, quantum-safe IKEv2 tunnel from the branch firewall to the floating IP | Site-to-site traffic between the two sites. The tunnel stays pointed at the floating IP when the pair fails over |
 
 ### What happens on failover
 
@@ -108,27 +112,38 @@ open -e terraform.tfvars                  # set the required values below
 ./deploy.sh                               # check, plan, confirm, build, configure, verify
 ```
 
-### Required values: set these in `terraform.tfvars`
+### Required values: your project ID and license code
 
 This repository contains no project IDs, license codes or other
-deployment-specific values. You provide them in `terraform.tfvars`, which is
-**git-ignored**, so they never leave your machine. Never put them in any
-committed file.
+deployment-specific values. The **project ID** comes from an environment
+variable, so no file in this directory holds it; add it to your shell
+profile (`~/.zshrc`) and open a new terminal:
+
+```bash
+export TF_VAR_project_id="your-project-id"
+```
+
+Terraform reads `TF_VAR_project_id` as the `project_id` variable. Don't also
+set `project_id` in `terraform.tfvars`: Terraform lets the file override the
+environment, so `deploy.sh` refuses to run if the two disagree.
+
+Everything else goes in `terraform.tfvars`, which is **git-ignored**, so it
+never leaves your machine. Never put these values in any committed file.
 
 | Variable | Required | What to put there |
 |---|---|---|
-| `project_id` | **yes** | Your Google Cloud project ID |
+| `TF_VAR_project_id` (environment) | **yes** | Your Google Cloud project ID, exported in your shell rather than written to a file |
 | `panos_auth_codes` | **yes**, for `license_type = "byol"` | Your VM-Series auth code from the Palo Alto Networks support portal. It must cover three firewalls, or set `branch_auth_codes` (see [Licensing](#licensing)) |
 | `branch_auth_codes` | no | A separate auth code for the branch firewall |
 | `mgmt_allowed_cidrs` | recommended | Who may reach the firewalls' management pages (see [Operating notes](#operating-notes)) |
 
 If you skip the copy step, `./deploy.sh` writes a starter
 `terraform.tfvars` on its first run and stops so you can fill it in. It
-refuses to continue while `project_id` or `panos_auth_codes` still hold
-their placeholders. Every other setting is optional and listed, with its
-default, in `terraform.tfvars.example`. The PAN-OS admin password, SSH key
-and IPsec pre-shared key are generated for you into `.secrets/`, which is
-also git-ignored.
+refuses to continue while `TF_VAR_project_id` is unset or `panos_auth_codes`
+still holds its placeholder. Every other setting is optional and listed, with its
+default, in `terraform.tfvars.example`. The PAN-OS admin password, SSH key,
+IPsec pre-shared key and post-quantum pre-shared key are generated for you
+into `.secrets/`, which is also git-ignored.
 
 Allow about **35 minutes**: roughly 5 for Terraform, then 10 to 20 while the
 firewalls boot, then several minutes of configuration and content
@@ -261,15 +276,17 @@ nic1 is management.
 |---|---|
 | Bootstrap | One Cloud Storage bucket per firewall (uniform access, public access prevented, versioned), holding its `init-cfg.txt`, `bootstrap.xml` and license auth code |
 | Credentials | One PAN-OS admin password and one SSH key for all three firewalls |
-| Local files | `.secrets/admin_password` (PAN-OS password), `.secrets/panw-ha-key.pem` (SSH key) and `.secrets/ipsec_psk` (IKE pre-shared key), mode 0600, git-ignored |
+| Local files | `.secrets/admin_password` (PAN-OS password), `.secrets/panw-ha-key.pem` (SSH key) `.secrets/ipsec_psk` (IKE pre-shared key) and `.secrets/ipsec_ppk` (post-quantum pre-shared key), mode 0600, git-ignored |
 
 ### The IPsec tunnel
 
 | Item | Setting |
 |---|---|
 | Endpoints | Branch untrust public IP ↔ the pair's floating IP |
-| IKE | IKEv2, AES-256-CBC / SHA-256 / DH group 14, 8 h; pre-shared key (generated into `.secrets/ipsec_psk`, or set `ipsec_psk`) |
-| IPsec | ESP AES-256-CBC / SHA-256, PFS group 14, 1 h |
+| IKE | IKEv2 only, AES-256-GCM, DH group 20 (ECDH P-384) **plus** additional key exchanges ML-KEM-768 (round 1) and ML-KEM-1024 (round 2), 8 h; profile `panw-ike-pqc`. Authentication: pre-shared key (generated into `.secrets/ipsec_psk`, or set `ipsec_psk`) |
+| Post-quantum pre-shared key | RFC 8784 PPK `ppk-1`, negotiation mode **mandatory**, 256-bit (generated into `.secrets/ipsec_ppk`, or set `ipsec_ppk`). Never sent on the wire |
+| Gateway options | IKEv2 fragmentation on (the ML-KEM messages exceed one packet), PQ KEM on, block vulnerable cipher on |
+| IPsec | ESP AES-256-GCM, PFS DH group 20 **plus** ML-KEM-768, 1 h; profile `panw-ipsec-pqc` |
 | NAT traversal | On at both ends. The branch sits behind Google Cloud's 1:1 NAT and identifies itself by its **public** IP; the pair owns the floating IP directly (IKE ID type `ipaddr` on both) |
 | Tunnel interfaces | `tunnel.1` on all three firewalls, `169.254.100.0/30` (`tunnel_cidr`): `.1` on the pair, `.2` at the branch |
 | Routing | Static route on each end: the other site's CIDR via `tunnel.1`. The pair's workloads need no change (their default route already reaches the active firewall) |
@@ -329,7 +346,9 @@ already right.
    see exactly the active firewall as healthy**, that `http://<floating-ip>/`
    answers, and the tunnel. For the tunnel it checks for an SA at the branch
    (and starts negotiation if there is none), reports the SA on the active
-   firewall of the pair, then has the branch test server fetch
+   firewall of the pair, **fails unless both ends' live SAs show the PPK and
+   the ML-KEM exchanges** (so a fallback to classical crypto cannot pass
+   unnoticed), then has the branch test server fetch
    `http://<pair test server>/ip` over IAP SSH, across the tunnel.
 
 `--verify-only` runs steps 1, 2 and 6 only.
@@ -338,7 +357,8 @@ already right.
 
 ## Design decisions
 
-Every note was verified on a live deployment of PAN-OS 11.2.15 in Google
+Notes 1 to 14 were first verified on a live deployment of PAN-OS 11.2.15, and
+note 15 on PAN-OS 12.2.3, in Google
 Cloud (`us-central1`), including load-balancer failover, loopback health
 checks, IKE from the floating IP, inbound publishing, the tunnel end to end,
 and a failover test. Several record problems found on that first deploy, so
@@ -485,6 +505,27 @@ retrying inside a stale IKE SA until dead-peer detection expires it (about
 10 minutes). A passive firewall's monitor sits idle, because its dataplane
 is down.
 
+**15. The tunnel is quantum-safe, which is why the build needs PAN-OS 12.2.3.**
+A classical Diffie-Hellman exchange can be recorded today and broken later
+by a quantum computer running Shor's algorithm ("harvest now, decrypt
+later"). Every key the tunnel uses therefore depends on three independent
+secrets, and an attacker must break all of them: ECDH group 20; two NIST
+FIPS 203 ML-KEM exchanges (768, then 1024) carried in IKE_INTERMEDIATE
+messages (RFC 9242 / RFC 9370); and a post-quantum pre-shared key mixed into
+the key derivation (RFC 8784), which is never transmitted. Child SAs and
+every rekey get PFS from group 20 plus ML-KEM-768. PPK negotiation is
+mandatory and the gateways block vulnerable ciphers, so the tunnel never
+falls back to classical-only keys. AES-256-GCM keeps the symmetric layer
+strong against Grover's algorithm. PAN-OS 11.2 offers only the
+pre-standard Kyber, ML-KEM arrived in 12.1, and Palo Alto documents
+12.2.3 as the minimum for the gateway options used here, so `panos_version`
+refuses anything older. Verified on a live PAN-OS 12.2.3 deployment in
+Google Cloud: all three firewalls committed the configuration, and
+`show vpn ike-sa` reported
+`PSK/DH20+PPK/AES256-GCM16/COMBINED/ML-KEM-768/ML-KEM-1024` at both ends,
+with IPsec SAs on AES-256-GCM and PFS `DH20` + `ML-KEM-768` (the passive
+firewall holds the same SA, copied over HA2).
+
 ---
 
 ## Operating notes
@@ -513,9 +554,11 @@ for the pair, `-replace='google_compute_instance.branch_fw[0]'` for the
 branch. Then run `configure.py` again to restore the tunnel and content
 updates.
 
-**Changing the pre-shared key.** `configure.py` sets the key when it creates
-an IKE gateway, but cannot compare it later because PAN-OS stores it
-encrypted. To change it, set `ipsec_psk`, delete the IKE gateways (`branch-gw`
+**Changing the pre-shared key or the post-quantum PPK.** `configure.py` sets
+both keys when it creates an IKE gateway, but cannot compare them later
+because PAN-OS stores them encrypted. To change one, set `ipsec_psk` or
+`ipsec_ppk` (or generate a new PPK with
+`terraform apply -replace=random_id.ipsec_ppk`), delete the IKE gateways (`branch-gw`
 on both nodes of the pair, `hub-gw` at the branch), and re-run
 `configure.py`.
 
@@ -572,7 +615,7 @@ code from its bootstrap package at first boot.
 `terraform.tfvars` is git-ignored, so the codes stay out of version control.
 `deploy.sh` refuses to run a BYOL deploy without `panos_auth_codes`, warns
 when the branch is reusing it, and checks that the VM-Series image
-(`vmseries-flex-<license_type>-11215` in `paloaltonetworksgcp-public`)
+(`vmseries-flex-<license_type>-1223` in `paloaltonetworksgcp-public`)
 exists before planning. Replacing a firewall does not release its license:
 deactivate old serial numbers in the Palo Alto support portal or the code may
 run out of seats. Antivirus and WildFire content updates need the matching
